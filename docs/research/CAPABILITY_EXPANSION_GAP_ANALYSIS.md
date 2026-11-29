@@ -1,0 +1,14 @@
+# AEGIS Capability Expansion Gap Analysis (CAP-00 vs Target Architecture)
+
+**Audit Date**: 2026-11-29  
+**Reference**: Derived strictly from verified inspection of `src/` + `migrations/` + live Stage 1.2–1.4B tests.
+
+| Capability Area | Current Verified State | Concrete Gap | Impact on Real Tasks | Priority Track |
+| :--- | :--- | :--- | :--- | :--- |
+| **Control & Registry Persistence** | Only `tasks`, `workflow_runs`, `agent_runs`, `agent_messages`, `decisions` persist in D1 (`src/core/repositories.ts`). | 15+ subsystem stores (`skillRouter`, `memoryService`, `failureMemory`, `quotaGuard`, `dagEngine`, `browserAdapter`, etc.) live in Worker module RAM (`src/worker/index.ts:60-81`) and reset per isolate restart. `/api/skills/:id/approve` skips `approveSkillAsync` hash binding. | Approvals, skills, memories, and quota counts can vanish on isolate recycle. | **CAP-02 / CAP-10** |
+| **Skill Injection into Agents** | `.agents/skills/` holds 7 `SKILL.md` files; `JarvisSkillRouter.routeForObjective()` exists. | `SwarmOrchestrator` never loads workspace or D1 skills during prompt assembly, and `CORE_SKILLS` (`src/core/skillRegistry.ts`) is a static 5-item array. | Agents like `04 Developer` lack active design/verification discipline at runtime. | **CAP-02** |
+| **Agent Loop (Single-Shot vs ReAct)** | `SwarmOrchestrator` runs one `ai.generate()` call per specialist (`src/core/swarmOrchestrator.ts:100`); `aiAdapter.ts` rejects `functionCall` with `MODEL_TOOL_CALL_UNSUPPORTED`. | No bounded tool-execution loop wiring `ToolRegistry` + `SecurityGateway`. | Agents cannot inspect files, run checks, or self-correct errors mid-task. | **CAP-03 / CAP-04** |
+| **Live Browser Observation & Vision** | `MockBrowserAutomationAdapter` (`mode: 'mock'`) only; `DevToolsActivePort` missing on host Chrome; `GeminiModelAdapter` only sends text. | No real Playwright/CDP adapter, no artifact storage for PNGs, no VLM `inlineData` input path. | Agents build "blind" UIs and cannot verify layout, console, or reload state. | **CAP-04 / CAP-05** |
+| **Retrieval & Hallucination Control** | `MemoryService.query()` does in-memory `.includes(q)`. | No D1 `FTS5` lexical BM25, no `RRF` fusion, no enforced CoVe/CRAG verification step. | Poor recall on exact symbols/errors; relies on prompt obedience. | **CAP-07** |
+| **Repository & Sandbox Boundary** | No `.git` repo initialized; `SkillEvolutionService` hits `SANDBOX_UNAVAILABLE` inside Workers. | No Git branch/worktree isolation and no remote CI/WebContainer test runner bridge. | Parallel code isolation and automated Worker-triggered builds are blocked. | **CAP-08** |
+| **Agent Roster Alignment** | `AGENTS.md` mandates 9 logical agents; `agentRegistry.ts:90` includes `10 business_development`. | Documentation/rule vs code mismatch on fixed agent count. | Unclear governance if capability vs agent count diverges. | **CAP-00 / CAP-02** |

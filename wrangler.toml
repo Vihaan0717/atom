@@ -1,0 +1,16 @@
+name = "aegis-3-0"
+main = "src/worker/index.ts"
+compatibility_date = "2025-02-14"
+
+[vars]
+AEGIS_ENV = "production"
+AUTH_MODE = "production"
+GEMINI_MODEL = "gemini-3.6-flash"
+AEGIS_MAX_CONCURRENT_WORKERS = "2"
+AEGIS_DAILY_TOKEN_BUDGET = "50000"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "aegis-db"
+database_id = "a69b6e5c-4339-427b-8212-e977876a8e63"
+migrations_dir = "migrations"

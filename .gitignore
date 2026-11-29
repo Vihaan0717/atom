@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.wrangler/
+backups/
+.dev.vars
+.env*
+!.env.example
+*.local
+*.sqlite
+*.db
+*.pem
+*.key
+*.log
+tmp/
+prototypes/*/node_modules/
+prototypes/*/dist/
