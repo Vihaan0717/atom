@@ -8,3 +8,6 @@
 - [x] **Phase 5**: Live Swarm Runtime & Command Center — `WorkerRuntimeService` (bounded concurrency), `SwarmEventBus`, `WorkflowDagEngine` (cycle detection), `CicdService`, and `MockBrowserAutomationAdapter` (domain allowlist).
 - [x] **Phase 6**: Continual Learning & Shared RAG (`MemoryService`, domain-isolated `finance` retrieval, feedback & safe improvement proposals).
 - [x] **Phase 7**: Full System Verification, Security Audit (`docs/PHASE_7_SECURITY_AUDIT.md`), Deployment Checklist (`docs/PHASE_7_DEPLOYMENT_CHECKLIST.md`), and Verification Report (`docs/PHASE_7_VERIFICATION_REPORT.md`). Ready for user-authorized `npx wrangler deploy`.
+- [x] **CAP-02**: D1 Skill & Quota Persistence, Async SHA-256 Approval, and Level-2 Progressive Skill Injection (`migrations/0006_cap02_skills_quota.sql`, `docs/CAP_02_VERIFICATION_REPORT.md`).
+- [x] **CAP-03**: Bounded ReAct / Function-Calling Tool Execution Engine (`migrations/0007_cap03_tool_execution.sql`, `src/core/reactToolEngine.ts`, `docs/CAP_03_VERIFICATION_REPORT.md`).
+- [x] **CAP-04**: Browser Observation Port, SSRF Allowlist, Artifact Metadata & CAP-03 Browser Tools (`migrations/0008_cap04_browser_observation.sql`, `src/core/browserAutomation.ts`, `docs/CAP_04_VERIFICATION_REPORT.md`; live Chromium/Playwright bridge optional/environment-gated).

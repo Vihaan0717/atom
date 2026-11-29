@@ -8,6 +8,70 @@ import type {
   UsageSnapshot,
 } from './types';
 
+export interface NormalizedToolCall {
+  callId: string;
+  toolName: string;
+  arguments: Record<string, unknown>;
+  provider?: string;
+}
+
+export type NormalizedModelTurn =
+  | { kind: 'message'; content: string }
+  | { kind: 'tool_calls'; content?: string; calls: NormalizedToolCall[] }
+  | { kind: 'finished'; content: string }
+  | { kind: 'refusal'; reason: string }
+  | { kind: 'invalid'; reason: string };
+
+/**
+ * Normalizes provider-specific AIResponse into a provider-independent turn.
+ * Never infers tool calls from plain assistant prose.
+ */
+export function normalizeModelTurn(res: AIResponse, maxCallsPerTurn = 3): NormalizedModelTurn {
+  if (res.completionStatus === 'SAFETY' || res.completionStatus === 'PROHIBITED_CONTENT' || res.completionStatus === 'PROMPT_BLOCKED') {
+    return { kind: 'refusal', reason: `Provider refused generation (${res.completionStatus}).` };
+  }
+
+  const rawCalls = res.functionCalls;
+  if (Array.isArray(rawCalls) && rawCalls.length > 0) {
+    if (rawCalls.length > maxCallsPerTurn) {
+      return { kind: 'invalid', reason: `Too many tool calls in one turn (${rawCalls.length} > ${maxCallsPerTurn}).` };
+    }
+    const calls: NormalizedToolCall[] = [];
+    const seenIds = new Set<string>();
+    for (let i = 0; i < rawCalls.length; i++) {
+      const fc = rawCalls[i];
+      if (!fc || typeof fc.name !== 'string' || !fc.name.trim()) {
+        return { kind: 'invalid', reason: `Malformed tool call at index ${i}: missing tool name.` };
+      }
+      if (fc.args !== undefined && (typeof fc.args !== 'object' || fc.args === null || Array.isArray(fc.args))) {
+        return { kind: 'invalid', reason: `Malformed arguments for tool '${fc.name}': expected JSON object.` };
+      }
+      const serialized = JSON.stringify(fc.args ?? {});
+      if (serialized.length > 8192) {
+        return { kind: 'invalid', reason: `Tool call arguments exceed 8192 byte limit for '${fc.name}'.` };
+      }
+      const callId = `call-${i}-${fc.name}`;
+      if (seenIds.has(callId)) {
+        return { kind: 'invalid', reason: `Duplicate tool call ID '${callId}'.` };
+      }
+      seenIds.add(callId);
+      calls.push({
+        callId,
+        toolName: fc.name.trim(),
+        arguments: (fc.args ?? {}) as Record<string, unknown>,
+        provider: res.provider,
+      });
+    }
+    return { kind: 'tool_calls', content: res.content || undefined, calls };
+  }
+
+  if (typeof res.content === 'string' && res.content.trim().length > 0) {
+    return { kind: 'finished', content: res.content };
+  }
+
+  return { kind: 'invalid', reason: 'Empty or unrecognized model response.' };
+}
+
 export interface AIProviderAdapter {
   readonly name: 'mock' | 'gemini' | 'workers-ai';
   generate(request: AIRequest): Promise<AIResponse>;
@@ -311,7 +375,7 @@ export class GeminiModelAdapter implements AIProviderAdapter {
       }
 
       const parsed = parseGeminiResponse(data, this.config.model);
-      if (parsed.functionCalls.length > 0 && !parsed.text.trim()) {
+      if (parsed.functionCalls.length > 0 && !parsed.text.trim() && !request.allowToolCalls) {
         throw new ProviderError({
           provider: 'gemini',
           model: this.config.model,

@@ -12,7 +12,11 @@ import { authenticateRequestAsync } from '../core/auth';
 import { AutomationService } from '../core/automationService';
 import { AutonomousResearchService } from '../core/autonomousResearchService';
 import { BriefingService, type BriefingType } from '../core/briefingService';
-import { MockBrowserAutomationAdapter } from '../core/browserAutomation';
+import {
+  LocalPlaywrightBridgeAdapter,
+  MockBrowserAutomationAdapter,
+  type BrowserAutomationPort,
+} from '../core/browserAutomation';
 import { CalendarService } from '../core/calendarService';
 import { CicdService } from '../core/cicdService';
 import { CommanderService } from '../core/commanderService';
@@ -28,6 +32,16 @@ import {
   InMemorySkillPersistenceRepository,
   QuotaPersistenceError,
 } from '../core/cap02Repositories';
+import {
+  D1ToolExecutionRepository,
+  InMemoryToolExecutionRepository,
+} from '../core/cap03Repositories';
+import {
+  D1BrowserObservationRepository,
+  InMemoryBrowserObservationRepository,
+} from '../core/cap04Repositories';
+import { ReactToolEngine } from '../core/reactToolEngine';
+import { Cap03ToolRegistry } from '../core/toolRegistry';
 import {
   JarvisSkillRouter,
   SKILL_ECOSYSTEM_SOURCES,
@@ -71,6 +85,9 @@ export interface Env {
 
 const memQuotaRepo = new InMemoryQuotaRepository();
 const memSkillRepo = new InMemorySkillPersistenceRepository();
+const memToolExecRepo = new InMemoryToolExecutionRepository();
+const memBrowserObsRepo = new InMemoryBrowserObservationRepository();
+const cap03ToolRegistry = new Cap03ToolRegistry();
 const quotaGuard = new QuotaGuard(50_000, memQuotaRepo);
 const securityGateway = new SecurityGateway();
 const legacyTaskStore = new TaskStore();
@@ -92,6 +109,20 @@ const swarmEventBus = new SwarmEventBus();
 const dagEngine = new WorkflowDagEngine();
 const cicdService = new CicdService();
 const browserAdapter = new MockBrowserAutomationAdapter();
+
+function resolveBrowserAdapter(env: Env): BrowserAutomationPort {
+  const e = env as Env & {
+    PLAYWRIGHT_BRIDGE_URL?: string;
+    PLAYWRIGHT_BRIDGE_TOKEN?: string;
+  };
+  if (e.PLAYWRIGHT_BRIDGE_URL) {
+    return new LocalPlaywrightBridgeAdapter(
+      e.PLAYWRIGHT_BRIDGE_URL,
+      e.PLAYWRIGHT_BRIDGE_TOKEN
+    );
+  }
+  return browserAdapter;
+}
 
 // Shared in-memory repositories for local/test runs without D1 binding
 const memTasks = new InMemoryTaskRepository();
@@ -539,7 +570,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
     const body = (await request.json().catch(() => ({}))) as { targetUrl?: string };
     if (!body.targetUrl) return json({ error: 'targetUrl is required.' }, 400);
     try {
-      const session = await browserAdapter.createSession(body.targetUrl);
+      const session = await resolveBrowserAdapter(env).createSession(body.targetUrl);
       return json({ session }, 201);
     } catch (err) {
       return json({ error: (err as Error).message }, 403);
@@ -839,6 +870,138 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
       return json({ error: 'assessmentId, taskId, and outcome are required.' }, 400);
     }
     return json({ record: failureMemory.recordOutcome(body.assessmentId, body.taskId, body.outcome) }, 201);
+  }
+
+  // CAP-03 & CAP-04 Bounded ReAct Tool Execution, Browser Observation & Approval Routes
+  const toolExecRepo = env.DB ? new D1ToolExecutionRepository(env.DB) : memToolExecRepo;
+  const browserObsRepo = env.DB ? new D1BrowserObservationRepository(env.DB) : memBrowserObsRepo;
+  const activeBrowserAdapter = resolveBrowserAdapter(env);
+  const reactEngine = new ReactToolEngine(
+    aiAdapter,
+    cap03ToolRegistry,
+    securityGateway,
+    toolExecRepo,
+    repos.tasks,
+    reqSkillRouter,
+    activeBrowserAdapter,
+    browserObsRepo,
+  );
+
+  if (path === '/api/browser/health' && request.method === 'GET') {
+    return json(await activeBrowserAdapter.healthCheck());
+  }
+
+  if (path === '/api/browser/observations' && request.method === 'GET') {
+    const taskId = url.searchParams.get('taskId') ?? '';
+    if (!taskId) return json({ error: 'taskId query parameter is required.' }, 400);
+    return json({ observations: await browserObsRepo.listObservationsByTask(taskId) });
+  }
+
+  if (path === '/api/browser/findings' && request.method === 'GET') {
+    const taskId = url.searchParams.get('taskId') ?? '';
+    if (!taskId) return json({ error: 'taskId query parameter is required.' }, 400);
+    return json({ findings: await browserObsRepo.listFindingsByTask(taskId) });
+  }
+
+  if (path === '/api/browser/findings' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      observationId?: string;
+      taskId?: string;
+      severity?: 'low' | 'medium' | 'high' | 'critical';
+      category?: 'functional' | 'accessibility' | 'responsive' | 'visual' | 'console_network';
+      description?: string;
+      expected?: string;
+      actual?: string;
+      evidenceArtifactId?: string;
+    };
+    if (!body.observationId || !body.taskId || !body.severity || !body.category || !body.description || !body.expected || !body.actual) {
+      return json({ error: 'observationId, taskId, severity, category, description, expected, and actual are required.' }, 400);
+    }
+    const finding = await browserObsRepo.saveFinding({
+      id: `fnd-${crypto.randomUUID()}`,
+      observationId: body.observationId,
+      taskId: body.taskId,
+      severity: body.severity,
+      category: body.category,
+      description: body.description,
+      expected: body.expected,
+      actual: body.actual,
+      status: 'open',
+      evidenceArtifactId: body.evidenceArtifactId ?? null,
+      createdAt: new Date().toISOString(),
+    });
+    return json({ finding }, 201);
+  }
+
+  const artifactMatch = path.match(/^\/api\/browser\/artifacts\/([^/]+)$/);
+  if (artifactMatch && request.method === 'GET') {
+    const art = await browserObsRepo.getArtifact(artifactMatch[1]);
+    if (!art) return json({ error: 'Artifact not found.' }, 404);
+    return json({ artifact: art });
+  }
+
+  if (path === '/api/executions/react' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      taskId?: string;
+      agentId?: string;
+      objective?: string;
+      workspaceFiles?: Record<string, string>;
+      maxTurns?: number;
+    };
+    if (!body.objective || !body.agentId) {
+      return json({ error: 'agentId and objective are required.' }, 400);
+    }
+    if (!getAllAgents().some((a) => a.id === body.agentId)) {
+      return json({ error: `Unknown agent ID: '${body.agentId}'` }, 400);
+    }
+    const result = await reactEngine.execute({
+      taskId: body.taskId ?? `task-${crypto.randomUUID()}`,
+      agentId: body.agentId as never,
+      objective: body.objective,
+      workspaceFiles: body.workspaceFiles,
+      maxTurns: body.maxTurns,
+    });
+    return json(result, 201);
+  }
+
+  const execStatusMatch = path.match(/^\/api\/executions\/([^/]+)$/);
+  if (execStatusMatch && request.method === 'GET') {
+    const exec = await toolExecRepo.getExecution(execStatusMatch[1]);
+    if (!exec) return json({ error: 'Execution not found.' }, 404);
+    return json({ execution: exec, toolCalls: await toolExecRepo.listToolCalls(exec.id) });
+  }
+
+  const execCancelMatch = path.match(/^\/api\/executions\/([^/]+)\/cancel$/);
+  if (execCancelMatch && request.method === 'POST') {
+    const cancelled = await reactEngine.cancelExecution(execCancelMatch[1]);
+    if (!cancelled) return json({ error: 'Execution not found.' }, 404);
+    return json({ execution: cancelled });
+  }
+
+  if (path === '/api/approvals/pending' && request.method === 'GET') {
+    return json({ approvals: await toolExecRepo.listPendingApprovals() });
+  }
+
+  const approveToolMatch = path.match(/^\/api\/approvals\/([^/]+)\/(approve|deny)$/);
+  if (approveToolMatch && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      reason?: string;
+      workspaceFiles?: Record<string, string>;
+    };
+    try {
+      const decision = approveToolMatch[2] === 'approve' ? 'approved' : 'denied';
+      const result = await reactEngine.resumeAfterApproval(
+        approveToolMatch[1],
+        decision,
+        auth.user ?? 'owner',
+        body.reason,
+        body.workspaceFiles,
+      );
+      return json(result, 200);
+    } catch (err) {
+      const msg = (err as Error).message;
+      return json({ error: msg }, /not found/i.test(msg) ? 404 : 400);
+    }
   }
 
   return json({ error: 'Not Found' }, 404);

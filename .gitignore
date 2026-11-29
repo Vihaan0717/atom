@@ -12,5 +12,6 @@ backups/
 *.key
 *.log
 tmp/
+artifacts/
 prototypes/*/node_modules/
 prototypes/*/dist/

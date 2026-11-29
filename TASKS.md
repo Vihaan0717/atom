@@ -10,3 +10,6 @@
 - [ ] Implement Worker API (`/api/health`, `/api/agents`, `/api/skills`, `/api/tasks`, `/api/jarvis/command`, `/api/security/audit`)
 - [ ] Implement React + Vite dark futuristic dashboard
 - [ ] Write and run automated unit & integration tests
+- [x] **CAP-02**: D1 Skill & Quota Persistence, Async Hash Approval, and Progressive Injection (`docs/CAP_02_VERIFICATION_REPORT.md`)
+- [x] **CAP-03**: Bounded ReAct Tool Execution Engine (`docs/CAP_03_VERIFICATION_REPORT.md`)
+- [x] **CAP-04**: Browser Observation Port, Security Allowlist & D1 Evidence (`docs/CAP_04_VERIFICATION_REPORT.md`)

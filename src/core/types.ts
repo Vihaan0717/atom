@@ -72,6 +72,8 @@ export interface AIRequest {
   prompt: string;
   maxTokens?: number;
   idempotencyKey?: string;
+  allowToolCalls?: boolean;
+  toolDeclarations?: Array<{ name: string; description: string; parameters: Record<string, unknown> }>;
 }
 
 export type GeminiCompletionStatus =
