@@ -7,7 +7,6 @@ if (!TOKEN) {
 }
 
 async function assertBridgeSecurity() {
-  // 1. Unauthorized request -> 401
   const unauth = await fetch(`${BRIDGE_URL}/open`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -17,7 +16,6 @@ async function assertBridgeSecurity() {
     throw new Error(`Expected 401 for unauthenticated /open, got ${unauth.status}`);
   }
 
-  // 2. Disallowed origin -> 403
   const badOrigin = await fetch(`${BRIDGE_URL}/open`, {
     method: 'POST',
     headers: {
@@ -30,7 +28,6 @@ async function assertBridgeSecurity() {
     throw new Error(`Expected 403 for disallowed origin, got ${badOrigin.status}`);
   }
 
-  // 3. SSRF metadata IP -> 403
   const ssrf = await fetch(`${BRIDGE_URL}/open`, {
     method: 'POST',
     headers: {
@@ -68,14 +65,29 @@ async function run() {
         taskId,
         agentId: 'developer',
         objective: 'Inspect http://localhost:5173/ for layout and console health.',
+        maxTurns: 6,
+        scriptedBrowserAudit: true,
       }),
     });
     const reactData = await reactRes.json();
-    console.log('REACT_EXECUTION_STATUS', reactRes.status, JSON.stringify({ taskId, ok: reactRes.ok, keys: Object.keys(reactData) }));
+    console.log('REACT_EXECUTION_STATUS', reactRes.status, JSON.stringify({
+      taskId,
+      ok: reactRes.ok,
+      error: reactData.error,
+      executionId: reactData.execution?.id,
+      status: reactData.execution?.status,
+      errorDetails: reactData.execution?.errorDetails,
+      toolCalls: (reactData.toolCalls || []).map((t) => ({ id: t.id, toolName: t.toolName, status: t.status })),
+      finalOutput: reactData.finalOutput,
+    }));
 
     const obsRes = await fetch(`${WORKER_URL}/api/browser/observations?taskId=${encodeURIComponent(taskId)}`, { headers: devHeaders });
     const obsData = await obsRes.json();
-    console.log('OBSERVATIONS_BEFORE_RESTART', JSON.stringify({ taskId, count: (obsData.observations || []).length }));
+    console.log('OBSERVATIONS_BEFORE_RESTART', JSON.stringify({
+      taskId,
+      count: (obsData.observations || []).length,
+      observations: (obsData.observations || []).map((o) => ({ id: o.id, url: o.url, title: o.title })),
+    }));
   }
 
   if (mode === 'verify-persisted') {
@@ -85,7 +97,11 @@ async function run() {
       headers: { 'x-aegis-dev-user': 'local-owner' },
     });
     const obsData = await obsRes.json();
-    console.log('OBSERVATIONS_AFTER_RESTART', JSON.stringify({ taskId, count: (obsData.observations || []).length }));
+    console.log('OBSERVATIONS_AFTER_RESTART', JSON.stringify({
+      taskId,
+      count: (obsData.observations || []).length,
+      observations: (obsData.observations || []).map((o) => ({ id: o.id, url: o.url, title: o.title })),
+    }));
   }
 }
 

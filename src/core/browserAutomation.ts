@@ -304,7 +304,18 @@ export class LocalPlaywrightBridgeAdapter implements BrowserAutomationPort {
   async open(targetUrl: string, viewport: ViewportProfile = 'desktop'): Promise<BrowserSession> {
     const check = validateBrowserTargetUrl(targetUrl, this.allowedOrigins);
     if (!check.ok) throw new Error(check.reason);
-    return this.callBridge<BrowserSession>('/open', { url: check.url.toString(), viewport });
+    const data = await this.callBridge<BrowserSession & { sessionId?: string; ok?: boolean }>('/open', {
+      url: check.url.toString(),
+      viewport,
+    });
+    const resolvedId = data.id || data.sessionId;
+    if (!resolvedId || resolvedId.length < 4) {
+      throw new Error('Playwright bridge /open returned invalid or missing sessionId.');
+    }
+    return {
+      ...data,
+      id: resolvedId,
+    };
   }
 
   async performAction(sessionId: string, action: string): Promise<BrowserSession> {

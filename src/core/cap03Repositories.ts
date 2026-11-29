@@ -104,7 +104,7 @@ export class D1ToolExecutionRepository implements ToolExecutionRepository {
         exec.status,
         exec.turnCount,
         exec.toolCallCount,
-        exec.tokensUsed,
+        exec.tokensUsed ?? 0,
         exec.finalOutput ?? null,
         exec.errorDetails ?? null,
         exec.createdAt,

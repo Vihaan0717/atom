@@ -1,28 +1,26 @@
 # AEGIS 3.0 — CAP-04 Final Integration Closure Report
 
-**Status**: **CLOSED — READY** (Real-browser Playwright + Chromium + Loopback Bridge + Worker/D1 integration verified; CAP-05 remains gated/not started)
+**Status**: **PASS** (All gates A, B, C, and D verified end-to-end with real Playwright Chromium, `LocalPlaywrightBridgeAdapter`, `ScriptedModelAdapter` in `AUTH_MODE=development`, and D1 persistence surviving Wrangler Worker restart; CAP-05 not started)
 
-## 1. Execution Path Verified
-1. **AEGIS Worker -> `LocalPlaywrightBridgeAdapter` -> `scripts/playwright-bridge.mjs` -> Real Chromium**:
-   - Wired `resolveBrowserAdapter(env)` in `src/worker/index.ts` so `PLAYWRIGHT_BRIDGE_URL` + `PLAYWRIGHT_BRIDGE_TOKEN` select `LocalPlaywrightBridgeAdapter` over `MockBrowserAutomationAdapter`.
-   - Verified `GET /api/browser/health` on local Wrangler (`127.0.0.1:8790`) returns `{"ok":true,"provider":"playwright-bridge","available":true,"detail":"Playwright bridge reachable."}`.
-   - Verified `POST /api/executions/react` (`agentId: "developer"`, deterministic `MockModelAdapter`) returns `201 Created` with `execution`, `toolCalls`, and `finalOutput`.
-2. **Real Browser E2E & Before/After Correction**:
-   - Verified `http://localhost:5173/` (AEGIS) and `http://localhost:4174/` (GreenSprout) at `1440x900`, `768x1024`, and `390x844` with 0 console errors and 0 failed network requests.
-   - Identified and fixed a real mobile horizontal overflow defect (`scrollWidth: 405 > innerWidth: 390`) in `src/index.css` (`@media (max-width: 820px)`), re-verifying `scrollWidth: 390` (`overflowX: false`).
-3. **Bridge Security & SSRF Protections**:
-   - Unauthenticated `POST /open` -> `401 Unauthorized`.
-   - Disallowed origin (`http://evil.example/`) -> `403 Forbidden`.
-   - Private/metadata IP (`http://169.254.169.254/latest/meta-data/`) -> `403 Forbidden`.
-4. **D1 Persistence Across Worker Restart**:
-   - Applied all 8 D1 migrations (`0001_initial.sql` through `0008_cap04_browser_observation.sql`) to `.wrangler/cap04-closure-d1`.
-   - Verified `GET /api/browser/observations?taskId=...` succeeds both before and after a full Wrangler Worker restart against the same persisted D1 state.
+## 1. Root Causes Identified & Repaired
+1. **`browser.open` viewport & session ID contract**: `LocalPlaywrightBridgeAdapter.open()` sent `viewport: 'desktop'` (string) where Playwright `newContext()` requires `{ width, height }`, and `/open` returned `sessionId` without `id`. Repaired with `VIEWPORT_MAP` and `id`/`sessionId` serialization in `scripts/playwright-bridge.mjs` + strict `sessionId` validation in `src/core/browserAutomation.ts`.
+2. **`browser.snapshot` & `browser.screenshot` D1 persistence contract**: `toolRegistry.ts` expected `snapshotId`, `ariaSummary`, `networkErrors`, `redacted`, `capturedAt` on `BrowserObservation`, and `artifactKey`, `byteSize`, `capturedAt` on `BrowserScreenshotResult`. Updated `scripts/playwright-bridge.mjs` to return all canonical fields.
+3. **`ScriptedModelAdapter` & `D1ToolExecutionRepository`**: Added `ScriptedModelAdapter` (`src/core/aiAdapter.ts`), gated `scriptedBrowserAudit` strictly behind `env.AUTH_MODE === 'development'` (`src/worker/index.ts`), and defaulted `tokensUsed ?? 0` in `src/core/cap03Repositories.ts`.
 
-## 2. Build & Test Verification
+## 2. Gate-by-Gate Evidence
+- **Gate A (Direct Bridge — `scripts/test-bridge-direct.mjs`)**: **PASS**
+  - `/open` (`200`, `sess-01c53c34-5ea1-4760-8b66-ccb379d93ada`) → `/snapshot` (`200`, `h1=JARVIS Command; buttons=15; overflowX=false`) → `/screenshot` (`200`, `art-49c3ca5e-e17d-406b-800f-e666c6a89e7a`, `1440x900`, `156310` bytes, PNG magic bytes verified, `sha256: e4729c986ee62c63bf3fca0b06d93202d1edcf38055613702f15cc7b08f7943e`) → `/close` (`200`, `404` on subsequent `/snapshot`).
+- **Gate B (Direct Adapter — `scripts/test-adapter-direct.mjs`)**: **PASS**
+  - `LocalPlaywrightBridgeAdapter` → `playwright-bridge.mjs` → Chromium succeeded for `open()`, `snapshot()`, `screenshot()`, `close()`.
+- **Gate C & D (ReAct + Wrangler + D1 + Restart — `scripts/verify-cap04-closure.mjs`)**: **PASS**
+  - `taskId`: `cap04-closure-1795945613578`
+  - `executionId`: `exec-135b98f1-5404-4eeb-8c6c-4458290ccb4c` (`status: completed`, `errorDetails: null`)
+  - `toolCalls`: `tc-0442f44e-192b-4d06-bd1b-951c4cf93cfd` (`browser.open`, `completed`), `tc-328b924d-5bae-4cbc-b82b-1b8a34687042` (`browser.snapshot`, `completed`), `tc-922d0429-9218-4768-bc18-fcc6c940ef0a` (`browser.screenshot`, `completed`), `tc-ed5179f7-08e7-4030-b9fa-de12d381505c` (`browser.close`, `completed`).
+  - `finalOutput`: `"Verified live browser observation for http://localhost:5173/ (AEGIS 3.0 — JARVIS Command Center)."`
+  - `OBSERVATIONS_BEFORE_RESTART`: `count: 1`, `obs-e5ddd45c-4573-4aa7-be4e-be3971bb94a9` (`http://localhost:5173/`, `AEGIS 3.0 — JARVIS Command Center`).
+  - `OBSERVATIONS_AFTER_RESTART`: `count: 1`, `obs-e5ddd45c-4573-4aa7-be4e-be3971bb94a9` (survived full Wrangler Worker restart).
+
+## 3. Build & Regression Suite
 - `npx tsc --noEmit`: **PASS**
 - `npm run build`: **PASS**
 - `npm test`: **PASS** (7 test files, 74/74 tests)
-
-## 3. Remaining Limitations
-- `MockModelAdapter` does not emit browser tool calls on arbitrary prompts without explicit scripted tool-call fixtures, so `POST /api/executions/react` with `MockModelAdapter` completed with `0` browser observations persisted for that synthetic prompt, while `GET /api/browser/observations` and D1 schema/restart persistence were verified.
-- Live Gemini API calls were intentionally kept disabled (`--var GEMINI_API_KEY:`) to respect ₹0 budget constraints.

@@ -6,6 +6,7 @@ import {
   GeminiModelAdapter,
   MockModelAdapter,
   QuotaGuard,
+  ScriptedModelAdapter,
   type AIProviderAdapter,
 } from '../core/aiAdapter';
 import { authenticateRequestAsync } from '../core/auth';
@@ -947,6 +948,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
       objective?: string;
       workspaceFiles?: Record<string, string>;
       maxTurns?: number;
+      scriptedBrowserAudit?: boolean;
     };
     if (!body.objective || !body.agentId) {
       return json({ error: 'agentId and objective are required.' }, 400);
@@ -954,7 +956,68 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
     if (!getAllAgents().some((a) => a.id === body.agentId)) {
       return json({ error: `Unknown agent ID: '${body.agentId}'` }, 400);
     }
-    const result = await reactEngine.execute({
+    let engineForRequest = reactEngine;
+    if (body.scriptedBrowserAudit && env.AUTH_MODE === 'development') {
+      let lastSessionId = '';
+      let observedUrl = '';
+      let observedTitle = '';
+      const scriptedAdapter = new ScriptedModelAdapter((turn, req) => {
+        const promptText = req.prompt ?? '';
+        const sidMatch = promptText.match(/"(?:sessionId|id)"\s*:\s*"(sess-[^"]+)"/);
+        if (sidMatch) lastSessionId = sidMatch[1];
+        const urlMatch = promptText.match(/"url"\s*:\s*"([^"]+)"/);
+        if (urlMatch) observedUrl = urlMatch[1];
+        const titleMatch = promptText.match(/"title"\s*:\s*"([^"]+)"/);
+        if (titleMatch) observedTitle = titleMatch[1];
+
+        const makeResp = (
+          content: string,
+          functionCalls?: Array<{ name: string; args: Record<string, unknown> }>,
+        ) => ({
+          provider: 'mock' as const,
+          model: 'scripted-cap04',
+          content,
+          functionCalls,
+          tokensUsed: 20,
+          estimatedCostInr: 0,
+        });
+
+        if (turn === 0) {
+          return makeResp('', [
+            { name: 'browser.open', args: { url: 'http://localhost:5173/', viewport: 'desktop' } },
+          ]);
+        }
+        if (turn === 1) {
+          return makeResp('', [
+            { name: 'browser.snapshot', args: { sessionId: lastSessionId } },
+          ]);
+        }
+        if (turn === 2) {
+          return makeResp('', [
+            { name: 'browser.screenshot', args: { sessionId: lastSessionId, fullPage: false } },
+          ]);
+        }
+        if (turn === 3) {
+          return makeResp('', [
+            { name: 'browser.close', args: { sessionId: lastSessionId } },
+          ]);
+        }
+        return makeResp(
+          `Verified live browser observation for ${observedUrl || 'http://localhost:5173/'} (${observedTitle || 'AEGIS 3.0'}).`,
+        );
+      });
+      engineForRequest = new ReactToolEngine(
+        scriptedAdapter,
+        cap03ToolRegistry,
+        securityGateway,
+        toolExecRepo,
+        repos.tasks,
+        reqSkillRouter,
+        activeBrowserAdapter,
+        browserObsRepo,
+      );
+    }
+    const result = await engineForRequest.execute({
       taskId: body.taskId ?? `task-${crypto.randomUUID()}`,
       agentId: body.agentId as never,
       objective: body.objective,

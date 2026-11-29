@@ -656,3 +656,37 @@ export function parseGeminiResponse(data: GeminiRawResponse, model: string): Par
     partTypes,
   };
 }
+
+/**
+ * Deterministic scripted adapter for local/integration testing of multi-turn ReAct tool loops.
+ */
+export class ScriptedModelAdapter implements AIProviderAdapter {
+  readonly name = 'mock' as const;
+  private turn = 0;
+
+  constructor(
+    private readonly handler: (turn: number, request: AIRequest) => AIResponse | Promise<AIResponse>,
+  ) {}
+
+  getProviderName(): 'mock' {
+    return 'mock';
+  }
+
+  async healthCheck() {
+    return { ok: true, provider: 'mock' as const, detail: 'Scripted adapter ready.' };
+  }
+
+  async generate(request: AIRequest): Promise<AIResponse> {
+    const currentTurn = this.turn++;
+    return this.handler(currentTurn, request);
+  }
+
+  async generateStructured<T>(request: AIRequest): Promise<{ data: T | null; raw: AIResponse }> {
+    const raw = await this.generate(request);
+    try {
+      return { data: JSON.parse(raw.content) as T, raw };
+    } catch {
+      return { data: null, raw };
+    }
+  }
+}

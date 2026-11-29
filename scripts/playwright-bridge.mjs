@@ -17,6 +17,21 @@ const ALLOWED_ORIGINS = new Set(
 
 const ARTIFACT_DIR = path.resolve(process.cwd(), 'artifacts', 'live-browser');
 
+const VIEWPORT_MAP = {
+  desktop: { width: 1440, height: 900 },
+  tablet: { width: 768, height: 1024 },
+  mobile: { width: 390, height: 844 },
+};
+
+function resolveViewport(vp) {
+  if (typeof vp === 'string' && VIEWPORT_MAP[vp]) {
+    return { name: vp, size: VIEWPORT_MAP[vp] };
+  }
+  if (vp && typeof vp === 'object' && typeof vp.width === 'number' && typeof vp.height === 'number') {
+    return { name: 'custom', size: { width: vp.width, height: vp.height } };
+  }
+  return { name: 'desktop', size: VIEWPORT_MAP.desktop };
+}
 let browser = null;
 const sessions = new Map();
 
@@ -82,8 +97,8 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 403, { ok: false, error: `Origin not allowed: ${targetUrl}` });
       }
       const b = await ensureBrowser();
-      const viewport = body.viewport || { width: 1440, height: 900 };
-      const context = await b.newContext({ viewport });
+      const { name: viewportName, size: viewportSize } = resolveViewport(body.viewport);
+      const context = await b.newContext({ viewport: viewportSize });
       const page = await context.newPage();
       const consoleLogs = [];
       const networkEvents = [];
@@ -112,15 +127,22 @@ const server = http.createServer(async (req, res) => {
       });
 
       const response = await page.goto(targetUrl, { waitUntil: 'networkidle', timeout: 20000 });
-      const sessionId = crypto.randomUUID();
-      sessions.set(sessionId, { context, page, consoleLogs, networkEvents });
+      const sessionId = `sess-${crypto.randomUUID()}`;
+      const createdAt = new Date().toISOString();
+      const title = await page.title();
+      sessions.set(sessionId, { context, page, consoleLogs, networkEvents, viewportName });
 
       return sendJson(res, 200, {
         ok: true,
+        id: sessionId,
         sessionId,
+        targetUrl: page.url(),
         url: page.url(),
-        title: await page.title(),
-        status: response ? response.status() : 200,
+        title,
+        viewport: viewportName,
+        status: 'open',
+        httpStatus: response ? response.status() : 200,
+        createdAt,
       });
     }
 
@@ -177,15 +199,63 @@ const server = http.createServer(async (req, res) => {
           linkCount: document.querySelectorAll('a').length,
         };
       });
-      return sendJson(res, 200, { ok: true, snapshot });
+      const consoleErrors = consoleLogs
+        .filter((l) => l.type === 'error' || l.type === 'pageerror')
+        .map((l) => l.text);
+      const networkFailures = networkEvents
+        .filter((e) => !e.ok && e.status >= 400)
+        .map((e) => `${e.method} ${e.url} -> ${e.status}`);
+      return sendJson(res, 200, {
+        ok: true,
+        sessionId: body.sessionId,
+        snapshotId: `snap-${crypto.randomUUID()}`,
+        url: page.url(),
+        title: snapshot.title,
+        viewport: session.viewportName || 'desktop',
+        ariaSummary: `h1=${snapshot.h1 || 'none'}; buttons=${snapshot.buttonCount}; links=${snapshot.linkCount}; overflowX=${snapshot.overflowX}`,
+        accessibilitySummary: `h1=${snapshot.h1 || 'none'}; buttons=${snapshot.buttonCount}; links=${snapshot.linkCount}; overflowX=${snapshot.overflowX}`,
+        domMetrics: {
+          innerWidth: snapshot.innerWidth,
+          scrollWidth: snapshot.scrollWidth,
+          overflowX: snapshot.overflowX,
+          buttonCount: snapshot.buttonCount,
+          linkCount: snapshot.linkCount,
+          bodyTextLen: snapshot.bodyTextLen,
+        },
+        consoleErrors,
+        networkErrors: networkFailures,
+        networkFailures,
+        redacted: true,
+        capturedAt: new Date().toISOString(),
+        snapshot,
+      });
     }
 
     if (url.pathname === '/screenshot') {
       await fs.mkdir(ARTIFACT_DIR, { recursive: true });
-      const name = String(body.name || `shot-${Date.now()}.png`).replace(/[^a-zA-Z0-9._-]/g, '_');
+      const artifactId = `art-${crypto.randomUUID()}`;
+      const name = String(body.name || `${artifactId}.png`).replace(/[^a-zA-Z0-9._-]/g, '_');
       const filePath = path.join(ARTIFACT_DIR, name);
-      await page.screenshot({ path: filePath, fullPage: Boolean(body.fullPage) });
-      return sendJson(res, 200, { ok: true, path: filePath });
+      const buf = await page.screenshot({ path: filePath, fullPage: Boolean(body.fullPage) });
+      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      const width = buf.length >= 24 ? buf.readUInt32BE(16) : 0;
+      const height = buf.length >= 24 ? buf.readUInt32BE(20) : 0;
+      const now = new Date().toISOString();
+      return sendJson(res, 200, {
+        ok: true,
+        artifactId,
+        artifactKey: filePath,
+        sessionId: body.sessionId,
+        path: filePath,
+        sha256,
+        width,
+        height,
+        byteSize: buf.length,
+        byteLength: buf.length,
+        mimeType: 'image/png',
+        capturedAt: now,
+        createdAt: now,
+      });
     }
 
     if (url.pathname === '/console') {

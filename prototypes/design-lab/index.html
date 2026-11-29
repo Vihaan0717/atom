@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KiteNote — Calm Knowledge Base for Small Technical Teams</title>
+  <link rel="stylesheet" href="./tokens.css">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">KiteNote</a>
+      <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="primary-nav" id="menu-btn">Menu</button>
+      <nav aria-label="Primary">
+        <ul class="nav-links" id="primary-nav" data-open="false">
+          <li><a href="#features">Features</a></li>
+          <li><a href="#faq">FAQ</a></li>
+          <li><a href="#early-access">Early Access</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top" class="container">
+    <section class="hero">
+      <div>
+        <h1>Calm, searchable engineering docs without wiki sprawl.</h1>
+        <p>KiteNote keeps architecture decisions, runbooks, and onboarding notes structured for teams of 3 to 25 engineers.</p>
+        <div class="cta-row">
+          <a class="btn-primary" href="#early-access">Request Early Access</a>
+          <a class="btn-secondary" href="#features">Explore Features</a>
+        </div>
+      </div>
+      <div class="card" aria-hidden="true">
+        <svg viewBox="0 0 320 200" width="320" height="200" style="width:100%;height:auto;" role="img" aria-label="KiteNote structured document preview">
+          <rect x="8" y="8" width="304" height="184" rx="10" fill="#eef2f6" stroke="#cbd5e1" />
+          <rect x="24" y="28" width="140" height="14" rx="4" fill="#0f5132" />
+          <rect x="24" y="54" width="240" height="10" rx="3" fill="#475569" opacity="0.5" />
+          <rect x="24" y="72" width="210" height="10" rx="3" fill="#475569" opacity="0.4" />
+          <rect x="24" y="102" width="124" height="64" rx="6" fill="#ffffff" stroke="#cbd5e1" />
+          <rect x="164" y="102" width="124" height="64" rx="6" fill="#ffffff" stroke="#cbd5e1" />
+        </svg>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <h2>Built for clarity under pressure</h2>
+      <div class="grid-3">
+        <article class="card">
+          <h3>Decision Records</h3>
+          <p>Link every ADR to its owning service and review date so stale guidance never lingers.</p>
+        </article>
+        <article class="card">
+          <h3>Zero-Noise Search</h3>
+          <p>Instant keyboard-first search across runbooks, API contracts, and incident postmortems.</p>
+        </article>
+        <article class="card">
+          <h3>Plain Markdown</h3>
+          <p>Portable files with clean Git sync—no proprietary lock-in or bloated formatting.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="faq" class="section">
+      <h2>Frequently Asked Questions</h2>
+      <div class="faq-item">
+        <button class="faq-btn" type="button" aria-expanded="false" aria-controls="faq-1">
+          <span>How does KiteNote differ from a general wiki?</span>
+          <span aria-hidden="true">+</span>
+        </button>
+        <div id="faq-1" hidden>
+          <p>KiteNote enforces lightweight document types (ADR, Runbook, Onboarding) with explicit ownership.</p>
+        </div>
+      </div>
+      <div class="faq-item">
+        <button class="faq-btn" type="button" aria-expanded="false" aria-controls="faq-2">
+          <span>Can we export our notes at any time?</span>
+          <span aria-hidden="true">+</span>
+        </button>
+        <div id="faq-2" hidden>
+          <p>Yes. Every workspace exports to standard Markdown and JSON with one click.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="early-access" class="section">
+      <h2>Request Early Access</h2>
+      <form class="form-box" id="access-form" novalidate>
+        <label for="work-email">Work email</label>
+        <input id="work-email" name="email" type="email" autocomplete="email" required placeholder="alex@team.example">
+        <button class="btn-primary" type="submit">Join Waitlist</button>
+        <div id="form-status" class="form-status" role="alert" aria-live="polite"></div>
+      </form>
+    </section>
+  </main>
+
+  <footer class="container">
+    <p>KiteNote Design Lab — Synthetic CAP-05 accessibility and responsive engineering fixture.</p>
+  </footer>
+
+  <script>
+    const menuBtn = document.getElementById('menu-btn');
+    const nav = document.getElementById('primary-nav');
+    menuBtn.addEventListener('click', () => {
+      const open = nav.getAttribute('data-open') === 'true';
+      nav.setAttribute('data-open', String(!open));
+      menuBtn.setAttribute('aria-expanded', String(!open));
+    });
+
+    document.querySelectorAll('.faq-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const expanded = btn.getAttribute('aria-expanded') === 'true';
+        const panel = document.getElementById(btn.getAttribute('aria-controls'));
+        btn.setAttribute('aria-expanded', String(!expanded));
+        panel.hidden = expanded;
+      });
+    });
+
+    const form = document.getElementById('access-form');
+    const emailInput = document.getElementById('work-email');
+    const statusEl = document.getElementById('form-status');
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const val = emailInput.value.trim();
+      if (!val || !val.includes('@')) {
+        statusEl.dataset.state = 'error';
+        statusEl.textContent = 'Please enter a valid work email address.';
+        emailInput.focus();
+        return;
+      }
+      statusEl.dataset.state = 'success';
+      statusEl.textContent = `Added ${val} to the KiteNote early access list.`;
+    });
+  </script>
+</body>
+</html>
