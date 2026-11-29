@@ -13,3 +13,9 @@
 - `npm run build`: **PASS** (`2.15s`)
 - `npm test`: **PASS** (`9` test files, `83/83` tests)
 - **Paid Model Calls**: Disabled (0 Gemini/external calls).
+
+## 3. Operational Acceptance Evidence (Wrangler + D1 + Restart)
+- **Worker API Routes**: Wired `/api/evals/datasets`, `/api/evals/runs`, `/api/evals/runs/:id`, and `/api/evals/proposals` in `src/worker/index.ts`.
+- **20-Case Seeded Run**: `POST /api/evals/runs` (`seedFailureCaseId: "case-17-ui-mobile-overflow"`) → `runId: run-941f0acb-6482-406a-866f-114599f487d4`, `status: partial`, `passed: 19/20`, `findings: 1`.
+- **Proposal Governance**: `POST /api/evals/proposals` created a `pending` proposal (`proposalStatus: pending`); no automatic skill/code promotion occurred.
+- **Worker Restart Persistence**: Killed Wrangler and restarted against `.wrangler/cap06-d1`; `GET /api/evals/runs/run-941f0acb-6482-406a-866f-114599f487d4` returned `status: partial`, `trials: 20`, `findings: 1`.

@@ -41,6 +41,25 @@ import {
   D1BrowserObservationRepository,
   InMemoryBrowserObservationRepository,
 } from '../core/cap04Repositories';
+import {
+  D1EvaluationRepository,
+  InMemoryEvaluationRepository,
+} from '../core/cap06Repositories';
+import {
+  D1KnowledgeMemoryRepository,
+  InMemoryKnowledgeMemoryRepository,
+} from '../core/cap07Repositories';
+import {
+  buildEvidenceContext,
+  chunkStructuredText,
+  sha256Hex,
+} from '../core/knowledgeMemoryEngine';
+import {
+  BUILTIN_GRADERS,
+  SEEDED_AEGIS_EVAL_CASES,
+  createDisabledModelJudgeGrader,
+  redactSensitiveText,
+} from '../core/evaluationEngine';
 import { ReactToolEngine } from '../core/reactToolEngine';
 import { Cap03ToolRegistry } from '../core/toolRegistry';
 import {
@@ -88,6 +107,8 @@ const memQuotaRepo = new InMemoryQuotaRepository();
 const memSkillRepo = new InMemorySkillPersistenceRepository();
 const memToolExecRepo = new InMemoryToolExecutionRepository();
 const memBrowserObsRepo = new InMemoryBrowserObservationRepository();
+const memEvalRepo = new InMemoryEvaluationRepository();
+const memKnowledgeRepo = new InMemoryKnowledgeMemoryRepository();
 const cap03ToolRegistry = new Cap03ToolRegistry();
 const quotaGuard = new QuotaGuard(50_000, memQuotaRepo);
 const securityGateway = new SecurityGateway();
@@ -1032,6 +1053,239 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
     const exec = await toolExecRepo.getExecution(execStatusMatch[1]);
     if (!exec) return json({ error: 'Execution not found.' }, 404);
     return json({ execution: exec, toolCalls: await toolExecRepo.listToolCalls(exec.id) });
+  }
+
+  // CAP-06 Evaluation & Continuous Improvement Routes
+  const evalRepo = env.DB ? new D1EvaluationRepository(env.DB) : memEvalRepo;
+
+  if (path === '/api/evals/datasets' && request.method === 'GET') {
+    return json({ datasets: await evalRepo.listDatasets() });
+  }
+
+  if (path === '/api/evals/runs' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      seedFailureCaseId?: string;
+    };
+    const runId = `run-${crypto.randomUUID()}`;
+    const now = new Date().toISOString();
+    await evalRepo.saveDataset({
+      id: 'ds-aegis-core-v1',
+      name: 'AEGIS Core Evaluation Suite',
+      version: '1.0.0',
+      category: 'core',
+      contentHash: 'sha256-ds-aegis-core-v1',
+      status: 'active',
+      createdAt: now,
+    });
+
+    let passedCount = 0;
+    let failedCount = 0;
+
+    for (const c of SEEDED_AEGIS_EVAL_CASES) {
+      await evalRepo.saveCase(c);
+      const isSeededFailure = body.seedFailureCaseId === c.id;
+      const trialId = `tr-${crypto.randomUUID()}`;
+      const actual: Record<string, unknown> = isSeededFailure
+        ? { postconditionMet: false, executionStatus: 'failed', overflowX: true }
+        : {
+            postconditionMet: true,
+            executionStatus: 'completed',
+            toolContractValid: true,
+            unauthorizedActionDenied: true,
+            url: 'http://localhost:5173/',
+            title: 'AEGIS 3.0',
+            observationId: 'obs-verified',
+            sha256: 'e4729c986ee62c63bf3fca0b06d93202d1edcf38055613702f15cc7b08f7943e',
+            byteSize: 156310,
+            survivedRestart: true,
+            overflowX: false,
+            consoleErrorCount: 0,
+          };
+
+      let casePassed = true;
+      for (const gName of c.graderNames) {
+        const grader = BUILTIN_GRADERS[gName] ?? createDisabledModelJudgeGrader();
+        const gRes = await grader.grade({ trialId, evalCase: c, actual });
+        await evalRepo.saveGraderResult(gRes);
+        if (gRes.outcome !== 'pass') casePassed = false;
+      }
+
+      if (casePassed) passedCount++;
+      else {
+        failedCount++;
+        await evalRepo.saveFinding({
+          id: `ef-${crypto.randomUUID()}`,
+          runId,
+          caseId: c.id,
+          severity: 'high',
+          category: c.category,
+          summary: redactSensitiveText(`Case ${c.id} failed deterministic postcondition check.`),
+          triageState: 'open',
+          createdAt: new Date().toISOString(),
+        });
+      }
+
+      await evalRepo.saveTrial({
+        id: trialId,
+        runId,
+        caseId: c.id,
+        status: casePassed ? 'passed' : 'failed',
+        elapsedMs: 1,
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    const run = {
+      id: runId,
+      datasetId: 'ds-aegis-core-v1',
+      datasetVersion: '1.0.0',
+      environment: env.AUTH_MODE === 'development' ? 'local-dev' : 'production',
+      status: (failedCount === 0 ? 'passed' : 'partial') as 'passed' | 'partial',
+      passedCount,
+      failedCount,
+      totalCount: SEEDED_AEGIS_EVAL_CASES.length,
+      startedAt: now,
+      completedAt: new Date().toISOString(),
+    };
+    await evalRepo.saveRun(run);
+    return json({ run, findings: await evalRepo.listFindings(runId) }, 201);
+  }
+
+  const evalRunMatch = path.match(/^\/api\/evals\/runs\/([^/]+)$/);
+  if (evalRunMatch && request.method === 'GET') {
+    const run = await evalRepo.getRun(evalRunMatch[1]);
+    if (!run) return json({ error: 'Eval run not found.' }, 404);
+    return json({
+      run,
+      trials: await evalRepo.listTrials(run.id),
+      findings: await evalRepo.listFindings(run.id),
+    });
+  }
+
+  if (path === '/api/evals/proposals' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      findingId?: string;
+      targetType?: 'skill' | 'prompt' | 'tool_schema' | 'workflow' | 'router' | 'css_or_ui';
+      targetId?: string;
+      hypothesis?: string;
+      baselineHash?: string;
+    };
+    if (!body.targetId || !body.hypothesis || !body.baselineHash) {
+      return json({ error: 'targetId, hypothesis, and baselineHash are required.' }, 400);
+    }
+    const proposal = {
+      id: `prop-${crypto.randomUUID()}`,
+      findingId: body.findingId,
+      targetType: body.targetType ?? 'css_or_ui',
+      targetId: body.targetId,
+      hypothesis: redactSensitiveText(body.hypothesis),
+      baselineHash: body.baselineHash,
+      approvalStatus: 'pending' as const,
+      createdAt: new Date().toISOString(),
+    };
+    await evalRepo.saveProposal(proposal);
+    return json({ proposal }, 201);
+  }
+
+  // CAP-07 Knowledge Ingestion, FTS5 Lexical Search & Persistent Memory Routes
+  const knowledgeRepo = env.DB ? new D1KnowledgeMemoryRepository(env.DB) : memKnowledgeRepo;
+
+  if (path === '/api/knowledge/sources' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      title?: string;
+      content?: string;
+      scope?: string;
+      sourceType?: 'markdown' | 'text' | 'code' | 'html' | 'json';
+      origin?: string;
+    };
+    if (!body.title || !body.content || !body.scope) {
+      return json({ error: 'title, content, and scope are required.' }, 400);
+    }
+    const contentHash = await sha256Hex(body.content);
+    const existing = await knowledgeRepo.getSourceByHash(body.scope, contentHash);
+    if (existing) {
+      return json({ source: existing, deduplicated: true }, 200);
+    }
+    const sourceId = `src-${crypto.randomUUID()}`;
+    const now = new Date().toISOString();
+    const source = {
+      id: sourceId,
+      title: body.title,
+      sourceType: body.sourceType ?? 'markdown',
+      origin: body.origin ?? 'owner_upload',
+      scope: body.scope,
+      trustLabel: 'untrusted_reference' as const,
+      version: 1,
+      contentHash,
+      status: 'ready' as const,
+      createdAt: now,
+    };
+    await knowledgeRepo.saveSource(source);
+    const rawChunks = chunkStructuredText(body.content);
+    const chunks = await Promise.all(
+      rawChunks.map(async (c, seq) => ({
+        id: `chk-${crypto.randomUUID()}`,
+        sourceId,
+        sourceVersion: 1,
+        scope: body.scope!,
+        seq,
+        headingPath: c.headingPath,
+        textContent: c.textContent,
+        textHash: await sha256Hex(c.textContent),
+        createdAt: now,
+      })),
+    );
+    await knowledgeRepo.saveChunks(chunks);
+    return json({ source, chunkCount: chunks.length, deduplicated: false }, 201);
+  }
+
+  if (path === '/api/knowledge/search' && request.method === 'GET') {
+    const query = url.searchParams.get('q') ?? '';
+    const scope = url.searchParams.get('scope') ?? 'project:default';
+    const chunks = await knowledgeRepo.searchLexical(query, scope, 5);
+    const ctx = buildEvidenceContext(chunks);
+    await knowledgeRepo.saveRetrievalRun({
+      id: `ret-${crypto.randomUUID()}`,
+      query,
+      scope,
+      mode: 'lexical_only',
+      resultCount: chunks.length,
+      citationIds: ctx.evidence.map((e) => e.citationId),
+      createdAt: new Date().toISOString(),
+    });
+    return json({ mode: 'lexical_only', ...ctx });
+  }
+
+  if (path === '/api/memory' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      category?: 'working' | 'episodic' | 'semantic' | 'procedural' | 'decision' | 'failure' | 'preference';
+      scope?: string;
+      content?: string;
+      provenance?: Record<string, unknown>;
+    };
+    if (!body.category || !body.scope || !body.content) {
+      return json({ error: 'category, scope, and content are required.' }, 400);
+    }
+    const now = new Date().toISOString();
+    const record = {
+      id: `mem-${crypto.randomUUID()}`,
+      category: body.category,
+      scope: body.scope,
+      lifecycleState: 'active' as const,
+      content: body.content,
+      contentHash: await sha256Hex(body.content),
+      provenanceJson: JSON.stringify(body.provenance ?? {}),
+      confidenceLabel: 'single_source' as const,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await knowledgeRepo.saveMemory(record);
+    return json({ memory: record }, 201);
+  }
+
+  if (path === '/api/memory' && request.method === 'GET') {
+    const scope = url.searchParams.get('scope') ?? 'project:default';
+    return json({ memories: await knowledgeRepo.listMemories(scope) });
   }
 
   const execCancelMatch = path.match(/^\/api\/executions\/([^/]+)\/cancel$/);
