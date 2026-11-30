@@ -1,10 +1,12 @@
 /**
- * Milestone A2: Local Model Gateway, Multi-Tier Router & Escalation Manager Tests
+ * Milestone A2: Local Model Gateway, Hardware-Aware Routing & Escalation Tests
  */
 import { describe, expect, it } from 'vitest';
-import { LocalModelAdapter } from '../src/core/localModelAdapter';
 import { ModelRouter, type RoutingContext } from '../src/core/modelRouter';
 import { EscalationManager } from '../src/core/escalationManager';
+import { ModelCapabilityRegistry } from '../src/core/modelCapabilityRegistry';
+import { OllamaLocalModelAdapter } from '../src/core/localModelGateway';
+import { LocalModelSidecar } from '../src/sidecar/localModelSidecar';
 import type { AIProviderAdapter } from '../src/core/aiAdapter';
 import type { AIRequest, AIResponse } from '../src/core/types';
 
@@ -29,11 +31,53 @@ function makeMockAI(name: 'mock' | 'gemini', content: string): AIProviderAdapter
   };
 }
 
-describe('Milestone A2: Local Model Gateway, Routing & Escalation', () => {
-  it('A2-01: routes deterministic formatting tasks directly to Tier 0', async () => {
-    const deterministic = makeMockAI('mock', 'Clean formatted output');
-    const router = new ModelRouter(deterministic);
+describe('Milestone A2: Hardware-Aware Capability Registry & Candidate Filtering', () => {
+  it('registers models and assesses safe host resource envelope', () => {
+    const registry = new ModelCapabilityRegistry({
+      totalRamBytes: 16 * 1024 * 1024 * 1024,
+      maxSafeModelRamBytes: 4.5 * 1024 * 1024 * 1024,
+    });
 
+    const host = registry.getHostProfile();
+    expect(host.cpuCores).toBe(8);
+    expect(host.maxConcurrentGenerations).toBe(1);
+
+    // Qwen2.5-Coder 1.5B fits safely
+    const qwen15Eval = registry.evaluateModelAvailability('qwen2.5-coder:1.5b');
+    expect(qwen15Eval.status).toBe('installed_and_ready');
+
+    // Register large 14B model that exceeds safe limit
+    registry.registerModel({
+      provider: 'ollama',
+      modelId: 'qwen2.5-coder:14b',
+      contextWindow: 32768,
+      supportsToolCalling: true,
+      supportsJsonSchema: true,
+      supportsVision: false,
+      supportedLanguages: ['en'],
+      capabilities: ['coding', 'reasoning'],
+      estimatedRamBytes: 9.5 * 1024 * 1024 * 1024, // 9.5 GB
+      tier: 'tier_2_strong_local',
+    });
+
+    const qwen14Eval = registry.evaluateModelAvailability('qwen2.5-coder:14b');
+    expect(qwen14Eval.status).toBe('insufficient_resources');
+    expect(qwen14Eval.reason).toContain('exceeding safe host limit');
+  });
+
+  it('selects best candidate for Tier 1 matching required capabilities', () => {
+    const registry = new ModelCapabilityRegistry();
+    const candidate = registry.findBestCandidate('tier_1_local_slm', ['coding', 'tool_calling']);
+    expect(candidate).toBeDefined();
+    expect(candidate?.modelId).toBe('qwen2.5-coder:1.5b');
+  });
+});
+
+describe('Milestone A2: Adaptive Multi-Tier Model Router', () => {
+  const deterministic = makeMockAI('mock', 'deterministic output');
+
+  it('A2-01: routes formatting and linting directly to Tier 0 without LLM calls', async () => {
+    const router = new ModelRouter(deterministic);
     const decision = await router.route({
       taskObjective: 'format and lint typescript files in src/',
       agentId: 'developer',
@@ -45,7 +89,7 @@ describe('Milestone A2: Local Model Gateway, Routing & Escalation', () => {
   });
 
   it('A2-02: routes destructive or financial proposals strictly to Tier 4 human owner', async () => {
-    const router = new ModelRouter(makeMockAI('mock', ''));
+    const router = new ModelRouter(deterministic);
 
     const financialDecision = await router.route({
       taskObjective: 'Execute UPI payment of ₹500',
@@ -64,92 +108,142 @@ describe('Milestone A2: Local Model Gateway, Routing & Escalation', () => {
     expect(destructiveDecision.requiresOwnerApproval).toBe(true);
   });
 
-  it('A2-03: routes routine tasks to Tier 1 local SLM when local adapter is healthy', async () => {
-    const deterministic = makeMockAI('mock', 'fallback');
-    const localAdapter = new LocalModelAdapter({
-      endpoint: 'http://127.0.0.1:11434',
-      model: 'qwen2.5-coder:1.5b',
-    });
+  it('A2-03: routes routine task to Tier 1 when SLM is installed and healthy', async () => {
+    const mockOllama = new OllamaLocalModelAdapter();
+    mockOllama.healthCheck = async () => ({ ok: true, provider: 'mock', latencyMs: 5 });
+    mockOllama.listInstalledModels = async () => ['qwen2.5-coder:1.5b'];
 
-    // Mock localAdapter.healthCheck to return healthy
-    localAdapter.healthCheck = async () => ({ ok: true, provider: 'mock', latencyMs: 5 });
-
-    const router = new ModelRouter(deterministic, localAdapter);
+    const router = new ModelRouter(deterministic, mockOllama);
     const decision = await router.route({
-      taskObjective: 'Summarize the git status of the project',
+      taskObjective: 'Summarize the status of task 42',
       agentId: 'jarvis',
       estimatedComplexity: 'simple',
     });
 
     expect(decision.selectedTier).toBe('tier_1_local_slm');
-    expect(decision.estimatedCost).toContain('₹0 (Local Compute)');
+    expect(decision.modelId).toBe('qwen2.5-coder:1.5b');
+    expect(decision.requiresOwnerApproval).toBe(false);
   });
 
-  it('A2-04: escalates to cloud tier when permitted, or Tier 4 handoff when cloud is disabled', async () => {
-    const deterministic = makeMockAI('mock', 'fallback');
-    const cloudAdapter = makeMockAI('gemini', 'cloud response');
+  it('A2-04: routes complex task to Tier 2 when installed and healthy', async () => {
+    const mockOllama = new OllamaLocalModelAdapter();
+    mockOllama.healthCheck = async () => ({ ok: true, provider: 'mock', latencyMs: 8 });
+    mockOllama.listInstalledModels = async () => ['qwen2.5-coder:7b'];
 
-    // Scenario A: Cloud tier disabled -> escalates to Tier 4 human handoff
-    const routerNoCloud = new ModelRouter(deterministic, undefined, cloudAdapter, false);
-    const decisionNoCloud = await routerNoCloud.route({
-      taskObjective: 'Redesign entire multi-agent distributed consensus algorithm',
-      agentId: 'commander',
-      estimatedComplexity: 'complex',
-      failureCount: 2,
-    });
-    expect(decisionNoCloud.selectedTier).toBe('tier_4_owner_human');
-    expect(decisionNoCloud.requiresOwnerApproval).toBe(true);
-
-    // Scenario B: Cloud tier allowed -> escalates to Tier 3 cloud/Antigravity
-    const routerWithCloud = new ModelRouter(deterministic, undefined, cloudAdapter, true);
-    const decisionWithCloud = await routerWithCloud.route({
-      taskObjective: 'Redesign entire multi-agent distributed consensus algorithm',
-      agentId: 'commander',
-      estimatedComplexity: 'complex',
-      failureCount: 2,
-    });
-    expect(decisionWithCloud.selectedTier).toBe('tier_3_cloud_antigravity');
-    expect(decisionWithCloud.requiresOwnerApproval).toBe(false);
-  });
-
-  it('A2-05: EscalationManager constructs compact handoff packages with invariants', () => {
-    const handoff = EscalationManager.createHandoff({
-      taskId: 'task-esc-001',
-      executionId: 'exec-123',
-      sourceTier: 'tier_1_local_slm',
-      targetTier: 'tier_3_cloud_antigravity',
-      reason: 'repeated_failure',
-      objective: 'Fix WebGL Three.js render context loss',
-      acceptanceCriteria: ['Canvas renders 60fps', 'Zero console warnings'],
-      turnCount: 4,
-      tokensUsed: 120,
-      gitCheckpoint: 'b0a16a5',
-      lastObservations: ['WebGL: Context lost event triggered'],
-      errorSummary: 'Three.js animation loop failed to recover WebGL context on resize',
-    });
-
-    expect(handoff.escalationId).toMatch(/^esc-/);
-    expect(handoff.checkpointDetails.taskId).toBe('task-esc-001');
-    expect(handoff.checkpointDetails.gitCheckpoint).toBe('b0a16a5');
-    expect(handoff.attemptedTrace.lastObservations).toContain('WebGL: Context lost event triggered');
-    expect(handoff.forbiddenActions).toContain('security:modify_policy');
-    expect(handoff.forbiddenActions).toContain('finance:payment');
-  });
-
-  it('A2-06: LocalModelAdapter handles timeout and connection failure gracefully', async () => {
-    const localAdapter = new LocalModelAdapter({
-      endpoint: 'http://127.0.0.1:54321', // Unreachable port
-      model: 'qwen2.5-coder:1.5b',
-      timeoutMs: 50,
-    });
-
-    const res = await localAdapter.generate({
+    const router = new ModelRouter(deterministic, mockOllama);
+    const decision = await router.route({
+      taskObjective: 'Refactor async execution pipeline with deadlock prevention',
       agentId: 'developer',
-      prompt: 'Refactor code',
+      estimatedComplexity: 'complex',
+      requiredCapabilities: ['coding'],
     });
 
-    expect(res.tokensUsed).toBe(0);
-    expect(res.content).toMatch(/Local model error|timed out/);
-    expect(res.pausedForQuota).toBe(false);
+    expect(decision.selectedTier).toBe('tier_2_strong_local');
+    expect(decision.modelId).toBe('qwen2.5-coder:7b');
+  });
+
+  it('A2-05: handles Tier 2 unavailable by recording tier_unavailable and escalating to Tier 4 when cloud disabled', async () => {
+    const mockOllama = new OllamaLocalModelAdapter();
+    mockOllama.healthCheck = async () => ({ ok: true, provider: 'mock', latencyMs: 5 });
+    mockOllama.listInstalledModels = async () => ['qwen2.5-coder:1.5b']; // Tier 2 not installed
+
+    const router = new ModelRouter(deterministic, mockOllama, undefined, false);
+    const decision = await router.route({
+      taskObjective: 'Complex architectural re-engineering',
+      agentId: 'developer',
+      estimatedComplexity: 'complex',
+    });
+
+    expect(decision.selectedTier).toBe('tier_4_owner_human');
+    expect(decision.requiresOwnerApproval).toBe(true);
+    const t2Eval = decision.candidateTiersEvaluated.find((t) => t.tier === 'tier_2_strong_local');
+    expect(t2Eval?.available).toBe(false);
+    expect(t2Eval?.rejectReason).toContain('tier_unavailable');
+  });
+
+  it('A2-06: escalates to Tier 3 when Tier 2 missing and cloud is explicitly authorized', async () => {
+    const mockOllama = new OllamaLocalModelAdapter();
+    mockOllama.healthCheck = async () => ({ ok: true, provider: 'mock', latencyMs: 5 });
+    mockOllama.listInstalledModels = async () => [];
+
+    const cloudAdapter = makeMockAI('gemini', 'cloud response');
+    const router = new ModelRouter(deterministic, mockOllama, cloudAdapter, true);
+
+    const decision = await router.route({
+      taskObjective: 'Complex research synthesis',
+      agentId: 'research',
+      estimatedComplexity: 'complex',
+    });
+
+    expect(decision.selectedTier).toBe('tier_3_cloud_antigravity');
+    expect(decision.adapterName).toBe('gemini');
+  });
+});
+
+describe('Milestone A2: Local Model Sidecar Security & Concurrency', () => {
+  const token = 'test-secret-token-1234';
+  const sidecar = new LocalModelSidecar({
+    port: 11438,
+    host: '127.0.0.1',
+    authToken: token,
+    ollamaEndpoint: 'http://127.0.0.1:11434',
+  });
+
+  it('starts sidecar and rejects unauthenticated requests on protected endpoints', async () => {
+    await sidecar.start();
+
+    // Health is public
+    const healthRes = await fetch('http://127.0.0.1:11438/health');
+    expect(healthRes.status).toBe(200);
+    const healthData = await healthRes.json() as any;
+    expect(healthData.sidecar).toBe('healthy');
+
+    // Models endpoint requires token
+    const unauthRes = await fetch('http://127.0.0.1:11438/models');
+    expect(unauthRes.status).toBe(401);
+
+    // With token
+    const authRes = await fetch('http://127.0.0.1:11438/models', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(authRes.status).toBe(200);
+    const modelsData = await authRes.json() as any;
+    expect(Array.isArray(modelsData.models)).toBe(true);
+
+    await sidecar.stop();
+  });
+
+  it('enforces loopback binding invariant', () => {
+    expect(() => {
+      new LocalModelSidecar({
+        port: 11439,
+        host: '0.0.0.0' as any,
+        authToken: 'token',
+        ollamaEndpoint: 'http://127.0.0.1:11434',
+      });
+    }).toThrow(/Security Violation: Local sidecar must bind strictly to 127.0.0.1/);
+  });
+});
+
+describe('Milestone A2: Escalation Handoff Package', () => {
+  it('creates sanitized, compact Antigravity handoff package with budget and forbidden boundaries', () => {
+    const pkg = EscalationManager.createHandoff({
+      taskId: 'task-a2-01',
+      executionId: 'exec-a2-01',
+      sourceTier: 'tier_1_local_slm',
+      targetTier: 'tier_4_owner_human',
+      reason: 'capability_exceeded',
+      objective: 'Refactor memory retrieval indices',
+      acceptanceCriteria: ['Zero query latency regression'],
+      errorSummary: 'Local SLM unable to parse recursive AST',
+      tokensUsed: 1250,
+      turnCount: 3,
+    });
+
+    expect(pkg.escalationId).toMatch(/^esc-/);
+    expect(pkg.reason).toBe('capability_exceeded');
+    expect(pkg.checkpointDetails.turnCount).toBe(3);
+    expect(pkg.forbiddenActions).toContain('security:modify_policy');
+    expect(pkg.forbiddenActions).toContain('finance:payment');
   });
 });
