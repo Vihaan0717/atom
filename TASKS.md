@@ -19,3 +19,4 @@
 - [x] **CAP-07.1**: Hybrid Retrieval, Evidence-Grounded RAG & Runtime Agent Memory Integration (`docs/CAP_07_1_VERIFICATION_REPORT.md`)
 - [x] **Adaptive Core A0**: Current State Audit & Target Architecture Blueprint (`docs/ADAPTIVE_CORE_VERIFICATION_REPORT.md`)
 - [x] **Adaptive Core A1**: Adaptive Runtime Integration & Task State Machine (`docs/ADAPTIVE_CORE_A1_VERIFICATION_REPORT.md`)
+- [x] **Adaptive Core A2**: Local Model Gateway, Multi-Tier Router & Escalation Manager (`docs/ADAPTIVE_CORE_A2_VERIFICATION_REPORT.md`)
