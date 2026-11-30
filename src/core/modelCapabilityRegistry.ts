@@ -115,7 +115,23 @@ export class ModelCapabilityRegistry {
   }
 
   private registerStandardProfiles(): void {
-    // Tier 1: Compact SLM candidates (fits well within 6GB free RAM)
+    // Tier 1: Primary General SLM candidate - Qwen3 1.7B
+    this.registerModel({
+      provider: 'ollama',
+      modelId: 'qwen3:1.7b',
+      parameterFamily: 'qwen3',
+      quantization: 'Q4_K_M',
+      contextWindow: 32768,
+      supportsToolCalling: true,
+      supportsJsonSchema: true,
+      supportsVision: false,
+      supportedLanguages: ['en', 'hi', 'te', 'multilingual'],
+      capabilities: ['reasoning', 'coding', 'summarization', 'extraction', 'conversation'],
+      estimatedRamBytes: 1.4 * 1024 * 1024 * 1024,
+      tier: 'tier_1_local_slm',
+    });
+
+    // Tier 1: Coding specialist candidate
     this.registerModel({
       provider: 'ollama',
       modelId: 'qwen2.5-coder:1.5b',

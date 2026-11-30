@@ -190,9 +190,25 @@ export class ModelRouter {
     }
 
     // Evaluate Tier 1 (Small Local Model) for routine, low-risk work
-    const tier1Candidate = this.registry.findBestCandidate('tier_1_local_slm', ctx.requiredCapabilities as string[]);
-    const isTier1Installed = tier1Candidate ? installedModels.some(m => m === tier1Candidate.modelId) : false;
-    const tier1Available = localHealth && !!tier1Candidate && isTier1Installed;
+    const tier1Candidates = this.registry.listModels().filter((m) => m.tier === 'tier_1_local_slm');
+    let selectedTier1Candidate: ModelProfile | null = null;
+
+    // Check installed candidates matching requirements
+    for (const c of tier1Candidates) {
+      if (installedModels.some(m => m === c.modelId)) {
+        const meetsCaps = (ctx.requiredCapabilities || []).every((req) =>
+          c.capabilities.includes(req as any) ||
+          (req === 'tool_calling' && c.supportsToolCalling) ||
+          (req === 'json_schema' && c.supportsJsonSchema)
+        );
+        if (meetsCaps) {
+          selectedTier1Candidate = c;
+          break;
+        }
+      }
+    }
+
+    const tier1Available = localHealth && !!selectedTier1Candidate;
 
     candidatesEvaluated.push({
       tier: 'tier_1_local_slm',
@@ -200,16 +216,16 @@ export class ModelRouter {
       available: tier1Available,
       rejectReason: !localHealth
         ? 'Local inference engine is unreachable.'
-        : !isTier1Installed
-        ? 'Tier 1 SLM is not installed in local runtime (tier_unavailable).'
+        : !selectedTier1Candidate
+        ? 'Tier 1 SLM candidate is not installed in local runtime (tier_unavailable).'
         : undefined,
     });
 
-    if (tier1Available && tier1Candidate) {
+    if (tier1Available && selectedTier1Candidate) {
       return {
         selectedTier: 'tier_1_local_slm',
         adapterName: this.localAdapter!.name,
-        modelId: tier1Candidate.modelId,
+        modelId: selectedTier1Candidate.modelId,
         reason: 'Routine task routed to compact Tier 1 local model.',
         requiresOwnerApproval: false,
         estimatedCost: '₹0 (Local)',

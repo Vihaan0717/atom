@@ -42,6 +42,10 @@ describe('Milestone A2: Hardware-Aware Capability Registry & Candidate Filtering
     expect(host.cpuCores).toBe(8);
     expect(host.maxConcurrentGenerations).toBe(1);
 
+    // Qwen3 1.7B fits safely
+    const qwen3Eval = registry.evaluateModelAvailability('qwen3:1.7b');
+    expect(qwen3Eval.status).toBe('installed_and_ready');
+
     // Qwen2.5-Coder 1.5B fits safely
     const qwen15Eval = registry.evaluateModelAvailability('qwen2.5-coder:1.5b');
     expect(qwen15Eval.status).toBe('installed_and_ready');
@@ -67,9 +71,9 @@ describe('Milestone A2: Hardware-Aware Capability Registry & Candidate Filtering
 
   it('selects best candidate for Tier 1 matching required capabilities', () => {
     const registry = new ModelCapabilityRegistry();
-    const candidate = registry.findBestCandidate('tier_1_local_slm', ['coding', 'tool_calling']);
+    const candidate = registry.findBestCandidate('tier_1_local_slm', ['reasoning', 'conversation']);
     expect(candidate).toBeDefined();
-    expect(candidate?.modelId).toBe('qwen2.5-coder:1.5b');
+    expect(candidate?.modelId).toBe('qwen3:1.7b');
   });
 });
 
