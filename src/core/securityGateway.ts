@@ -16,9 +16,9 @@ const IMMUTABLE_DENIED_PERMISSIONS = new Set<string>([
 ]);
 
 const AGENT_PERMISSIONS: Record<AgentId, Set<string>> = {
-  jarvis: new Set(['tasks:read', 'tasks:write', 'agents:read', 'agents:delegate', 'briefing:read']),
-  commander: new Set(['tasks:read', 'tasks:write', 'agents:read', 'agents:delegate']),
-  research: new Set(['research:read', 'tasks:read']),
+  jarvis: new Set(['tasks:read', 'tasks:write', 'agents:read', 'agents:delegate', 'briefing:read', 'places:read']),
+  commander: new Set(['tasks:read', 'tasks:write', 'agents:read', 'agents:delegate', 'places:read']),
+  research: new Set(['research:read', 'tasks:read', 'places:read']),
   developer: new Set(['code:read', 'code:write_sandbox', 'tasks:read']),
   analyst: new Set(['finance:read_isolated', 'calendar:read', 'tasks:read']),
   auditor: new Set(['audit:read', 'audit:write', 'tasks:read', 'agents:read']),

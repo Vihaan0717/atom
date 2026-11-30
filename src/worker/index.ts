@@ -54,6 +54,9 @@ import {
   D1KnowledgeMemoryRepository,
   InMemoryKnowledgeMemoryRepository,
 } from '../core/cap07Repositories';
+import { PlacesDiscoveryService } from '../core/placesDiscovery';
+import { VoiceIntentRouter } from '../core/voiceIntentRouter';
+import { D1VoiceRepository } from '../core/voiceRepositories';
 import {
   buildEvidenceContext,
   chunkStructuredText,
@@ -1404,6 +1407,94 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
     } catch (err) {
       return json({ error: (err as Error).message }, 400);
     }
+  }
+
+  const voiceRepo = new D1VoiceRepository(env.DB);
+  const voiceIntentRouter = new VoiceIntentRouter();
+  const placesDiscoveryService = new PlacesDiscoveryService();
+
+  if (path === '/api/voice/intent/route' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      utterance?: string;
+      contextLanguage?: 'en-IN' | 'te-IN' | 'hi-IN';
+      userDefaultLocation?: {
+        city?: string;
+        area?: string;
+        pinCode?: string;
+        latitude?: number;
+        longitude?: number;
+      };
+    };
+
+    if (!body.utterance || typeof body.utterance !== 'string') {
+      return json({ error: 'Utterance is required.' }, 400);
+    }
+
+    const routeResult = voiceIntentRouter.route({
+      utterance: body.utterance,
+      contextLanguage: body.contextLanguage,
+      userDefaultLocation: body.userDefaultLocation,
+    });
+
+    return json({ routeResult }, 200);
+  }
+
+  if (path === '/api/places/search' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      query: string;
+      location?: { latitude: number; longitude: number };
+      radiusMeters?: number;
+      openOnly?: boolean;
+      category?: string;
+      pinCode?: string;
+      minRating?: number;
+      maxResults?: number;
+      userProfileLocation?: { latitude: number; longitude: number; pinCode?: string };
+    };
+
+    if (!body.query && !body.category && !body.pinCode) {
+      return json({ error: 'Search query, category or pinCode required.' }, 400);
+    }
+
+    const searchResponse = await placesDiscoveryService.searchPlaces(
+      {
+        query: body.query || '',
+        location: body.location,
+        radiusMeters: body.radiusMeters,
+        openOnly: body.openOnly,
+        category: body.category,
+        pinCode: body.pinCode,
+        minRating: body.minRating,
+        maxResults: body.maxResults,
+      },
+      body.userProfileLocation
+    );
+
+    // Record audit run in D1
+    await voiceRepo.recordPlaceSearchRun({
+      id: `places_run_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      userId: auth.user ?? 'owner',
+      queryText: body.query || body.category || '',
+      intentType: 'LOCAL_PLACE_DISCOVERY',
+      resolvedLocation: body.location ? `${body.location.latitude},${body.location.longitude}` : undefined,
+      resultCount: searchResponse.results.length,
+    }).catch(() => null);
+
+    return json(searchResponse, 200);
+  }
+
+  if (path === '/api/places/verify-delivery' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      placeId?: string;
+      pinCode?: string;
+    };
+
+    if (!body.placeId || !body.pinCode) {
+      return json({ error: 'placeId and pinCode are required.' }, 400);
+    }
+
+    const result = await placesDiscoveryService.verifyDelivery(body.placeId, body.pinCode);
+    return json({ deliveryVerification: result }, 200);
   }
 
   const runtimeTaskCancelMatch = path.match(/^\/api\/runtime\/tasks\/([^/]+)\/cancel$/);

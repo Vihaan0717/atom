@@ -1,5 +1,7 @@
 import type { BrowserAutomationPort, ViewportProfile } from './browserAutomation';
 import type { BrowserObservationRepository } from './cap04Repositories';
+import type { PlacesProvider } from './placesDiscovery';
+import { MockPlacesProvider } from './placesDiscovery';
 import type { TaskRepository } from './repositories';
 import type { AgentId } from './types';
 
@@ -81,6 +83,7 @@ export interface ToolExecutionContext {
   workspaceFiles?: Record<string, string>;
   browserPort?: BrowserAutomationPort;
   browserRepo?: BrowserObservationRepository;
+  placesProvider?: PlacesProvider;
 }
 
 export interface ToolExecutionOutput {
@@ -553,6 +556,67 @@ export class Cap03ToolRegistry {
         if (!ctx.browserPort) return { ok: false, errorCode: 'BROWSER_UNAVAILABLE', errorMessage: 'Browser port not configured.' };
         await ctx.browserPort.close(String(args.sessionId));
         return { ok: true, data: { closed: true, sessionId: String(args.sessionId) } };
+      },
+    });
+
+    this.register({
+      id: 'places.search_nearby',
+      version: '1.0.0',
+      description: 'Search nearby places (restaurants, pharmacies, ATMs, etc.) by query or category.',
+      inputSchema: {
+        required: ['query'],
+        properties: {
+          query: { type: 'string', minLength: 2, maxLength: 200 },
+          category: { type: 'string', minLength: 2, maxLength: 50 },
+          pinCode: { type: 'string', minLength: 6, maxLength: 6 },
+        },
+        additionalProperties: false,
+      },
+      maxOutputBytes: 8192,
+      requiredPermission: 'places:read',
+      allowedRoles: ['jarvis', 'commander', 'research'],
+      riskClass: 'read_only',
+      requiresOwnerApproval: false,
+      timeoutMs: 5000,
+      readOnly: true,
+      idempotent: true,
+      async execute(args, ctx) {
+        const provider = ctx.placesProvider || new MockPlacesProvider();
+        const results = await provider.searchNearby({
+          query: String(args.query),
+          category: args.category ? String(args.category) : undefined,
+          pinCode: args.pinCode ? String(args.pinCode) : undefined,
+        });
+        return { ok: true, data: { count: results.length, places: results } };
+      },
+    });
+
+    this.register({
+      id: 'places.get_details',
+      version: '1.0.0',
+      description: 'Fetch detailed information, hours, phone, and delivery status for a specific place.',
+      inputSchema: {
+        required: ['placeId'],
+        properties: {
+          placeId: { type: 'string', minLength: 3, maxLength: 120 },
+        },
+        additionalProperties: false,
+      },
+      maxOutputBytes: 4096,
+      requiredPermission: 'places:read',
+      allowedRoles: ['jarvis', 'commander', 'research'],
+      riskClass: 'read_only',
+      requiresOwnerApproval: false,
+      timeoutMs: 3000,
+      readOnly: true,
+      idempotent: true,
+      async execute(args, ctx) {
+        const provider = ctx.placesProvider || new MockPlacesProvider();
+        const details = await provider.getPlaceDetails(String(args.placeId));
+        if (!details) {
+          return { ok: false, errorCode: 'PLACE_NOT_FOUND', errorMessage: `Place '${args.placeId}' not found.` };
+        }
+        return { ok: true, data: details };
       },
     });
   }
