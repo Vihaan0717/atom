@@ -34,6 +34,11 @@ import {
   QuotaPersistenceError,
 } from '../core/cap02Repositories';
 import {
+  AgentRuntimeCoordinator,
+  InMemoryTaskLifecycleRepository,
+} from '../core/agentRuntimeCoordinator';
+import {
+  D1TaskLifecycleRepository,
   D1ToolExecutionRepository,
   InMemoryToolExecutionRepository,
 } from '../core/cap03Repositories';
@@ -109,6 +114,7 @@ export interface Env {
 const memQuotaRepo = new InMemoryQuotaRepository();
 const memSkillRepo = new InMemorySkillPersistenceRepository();
 const memToolExecRepo = new InMemoryToolExecutionRepository();
+const memTaskLifecycleRepo = new InMemoryTaskLifecycleRepository();
 const memBrowserObsRepo = new InMemoryBrowserObservationRepository();
 const memEvalRepo = new InMemoryEvaluationRepository();
 const memKnowledgeRepo = new InMemoryKnowledgeMemoryRepository();
@@ -1320,6 +1326,92 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   if (path === '/api/memory' && request.method === 'GET') {
     const scope = url.searchParams.get('scope') ?? 'project:default';
     return json({ memories: await knowledgeRepo.listMemories(scope) });
+  }
+
+  // Adaptive Agent Core - Coordinator Endpoints
+  const lifecycleRepo = env.DB ? new D1TaskLifecycleRepository(env.DB) : memTaskLifecycleRepo;
+  const coordinator = new AgentRuntimeCoordinator(
+    reactEngine,
+    lifecycleRepo as any,
+    repos.tasks,
+    retrievalService,
+    toolExecRepo,
+  );
+
+  if (path === '/api/runtime/tasks' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      taskId?: string;
+      agentId?: string;
+      objective?: string;
+      preconditions?: string[];
+      constraints?: string[];
+      acceptanceCriteria?: string[];
+      workspaceFiles?: Record<string, string>;
+      maxTurns?: number;
+      maxRetries?: number;
+      memoryEnabled?: boolean;
+      memoryScope?: string;
+      autoExecute?: boolean;
+    };
+    if (!body.objective) {
+      return json({ error: 'objective is required.' }, 400);
+    }
+    const record = await coordinator.submitTask({
+      taskId: body.taskId,
+      agentId: body.agentId as never,
+      objective: body.objective,
+      preconditions: body.preconditions,
+      constraints: body.constraints,
+      acceptanceCriteria: body.acceptanceCriteria,
+      workspaceFiles: body.workspaceFiles,
+      maxTurns: body.maxTurns,
+      maxRetries: body.maxRetries,
+      memoryEnabled: body.memoryEnabled,
+      memoryScope: body.memoryScope,
+    });
+
+    if (body.autoExecute !== false) {
+      const execResult = await coordinator.executeTask(record.taskId, {
+        workspaceFiles: body.workspaceFiles,
+        maxTurns: body.maxTurns,
+        memoryEnabled: body.memoryEnabled,
+        memoryScope: body.memoryScope,
+      });
+      return json(execResult, 201);
+    }
+
+    return json({ record }, 201);
+  }
+
+  const runtimeTaskMatch = path.match(/^\/api\/runtime\/tasks\/([^/]+)$/);
+  if (runtimeTaskMatch && request.method === 'GET') {
+    const record = await coordinator.getStatus(runtimeTaskMatch[1]);
+    if (!record) return json({ error: 'Runtime task not found.' }, 404);
+    return json({ record });
+  }
+
+  const runtimeTaskExecuteMatch = path.match(/^\/api\/runtime\/tasks\/([^/]+)\/execute$/);
+  if (runtimeTaskExecuteMatch && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      workspaceFiles?: Record<string, string>;
+      maxTurns?: number;
+      memoryEnabled?: boolean;
+      memoryScope?: string;
+    };
+    try {
+      const result = await coordinator.executeTask(runtimeTaskExecuteMatch[1], body);
+      return json(result, 200);
+    } catch (err) {
+      return json({ error: (err as Error).message }, 400);
+    }
+  }
+
+  const runtimeTaskCancelMatch = path.match(/^\/api\/runtime\/tasks\/([^/]+)\/cancel$/);
+  if (runtimeTaskCancelMatch && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as { reason?: string };
+    const record = await coordinator.cancelTask(runtimeTaskCancelMatch[1], body.reason);
+    if (!record) return json({ error: 'Runtime task not found.' }, 404);
+    return json({ record });
   }
 
   const execCancelMatch = path.match(/^\/api\/executions\/([^/]+)\/cancel$/);

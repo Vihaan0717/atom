@@ -17,3 +17,5 @@
 - [x] **CAP-06**: Evaluation Infrastructure, Regression Prevention & Improvement Proposals (`docs/CAP_06_VERIFICATION_REPORT.md`)
 - [x] **CAP-07**: Persistent Agent Memory, Knowledge Ingestion & Evidence Grounding (`docs/CAP_07_VERIFICATION_REPORT.md`)
 - [x] **CAP-07.1**: Hybrid Retrieval, Evidence-Grounded RAG & Runtime Agent Memory Integration (`docs/CAP_07_1_VERIFICATION_REPORT.md`)
+- [x] **Adaptive Core A0**: Current State Audit & Target Architecture Blueprint (`docs/ADAPTIVE_CORE_VERIFICATION_REPORT.md`)
+- [x] **Adaptive Core A1**: Adaptive Runtime Integration & Task State Machine (`docs/ADAPTIVE_CORE_A1_VERIFICATION_REPORT.md`)

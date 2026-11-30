@@ -390,3 +390,102 @@ export class InMemoryToolExecutionRepository implements ToolExecutionRepository 
     return { ...next };
   }
 }
+
+import type { TaskLifecycleRecord, TaskLifecycleState } from './agentRuntimeCoordinator';
+
+export class D1TaskLifecycleRepository {
+  constructor(private readonly db: D1Database) {}
+
+  async saveRecord(record: TaskLifecycleRecord): Promise<void> {
+    // Map to tasks table in D1 cleanly (assigned_agent column)
+    await this.db
+      .prepare(
+        `INSERT OR REPLACE INTO tasks (id, title, description, assigned_agent, status, priority, requested_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'normal', 'owner', ?, ?)`,
+      )
+      .bind(
+        record.taskId,
+        record.objective.slice(0, 80),
+        JSON.stringify({
+          objective: record.objective,
+          preconditions: record.preconditions,
+          constraints: record.constraints,
+          acceptanceCriteria: record.acceptanceCriteria,
+          checkpointData: record.checkpointData,
+          executionId: record.executionId,
+          retrievalRunId: record.retrievalRunId,
+          retryCount: record.retryCount,
+          maxRetries: record.maxRetries,
+          finalOutput: record.finalOutput,
+          errorDetails: record.errorDetails,
+          lifecycleState: record.state,
+        }),
+        record.agentId,
+        record.state.toLowerCase(),
+        record.createdAt,
+        record.updatedAt,
+      )
+      .run();
+  }
+
+  async getRecord(taskId: string): Promise<TaskLifecycleRecord | null> {
+    const row = await this.db
+      .prepare(`SELECT * FROM tasks WHERE id = ? LIMIT 1`)
+      .bind(taskId)
+      .first<Record<string, unknown>>();
+    if (!row) return null;
+    let meta: Record<string, unknown> = {};
+    try {
+      meta = JSON.parse(String(row.description));
+    } catch {
+      meta = { objective: String(row.description) };
+    }
+    return {
+      taskId: String(row.id),
+      state: ((meta.lifecycleState as TaskLifecycleState) ?? (String(row.status).toUpperCase() as TaskLifecycleState)),
+      agentId: (row.assigned_agent as AgentId) ?? 'jarvis',
+      objective: (meta.objective as string) ?? String(row.title),
+      preconditions: (meta.preconditions as string[]) ?? [],
+      constraints: (meta.constraints as string[]) ?? [],
+      acceptanceCriteria: (meta.acceptanceCriteria as string[]) ?? [],
+      checkpointData: meta.checkpointData as Record<string, unknown> | undefined,
+      executionId: meta.executionId as string | undefined,
+      retrievalRunId: meta.retrievalRunId as string | undefined,
+      retryCount: Number(meta.retryCount ?? 0),
+      maxRetries: Number(meta.maxRetries ?? 2),
+      finalOutput: meta.finalOutput as string | undefined,
+      errorDetails: meta.errorDetails as string | undefined,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  async updateState(
+    taskId: string,
+    state: TaskLifecycleState,
+    details?: Partial<TaskLifecycleRecord>,
+  ): Promise<TaskLifecycleRecord | null> {
+    const cur = await this.getRecord(taskId);
+    if (!cur) return null;
+    const merged: TaskLifecycleRecord = {
+      ...cur,
+      ...details,
+      state,
+      updatedAt: new Date().toISOString(),
+    };
+    await this.saveRecord(merged);
+    return merged;
+  }
+
+  async listActive(): Promise<TaskLifecycleRecord[]> {
+    const res = await this.db
+      .prepare(`SELECT * FROM tasks WHERE status NOT IN ('completed', 'failed', 'cancelled')`)
+      .all<Record<string, unknown>>();
+    const list: TaskLifecycleRecord[] = [];
+    for (const r of res.results ?? []) {
+      const rec = await this.getRecord(String(r.id));
+      if (rec) list.push(rec);
+    }
+    return list;
+  }
+}
