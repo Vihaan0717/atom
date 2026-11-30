@@ -23,6 +23,12 @@ import {
   type ToolExecutionOutput,
 } from './toolRegistry';
 import type { AgentId } from './types';
+import {
+  buildBudgetedEvidenceContext,
+  HybridRetrievalService,
+  type RetrievalRun,
+} from './knowledgeMemoryEngine';
+import type { KnowledgeMemoryRepository } from './cap07Repositories';
 
 export interface ReactExecutionInput {
   taskId: string;
@@ -34,6 +40,8 @@ export interface ReactExecutionInput {
   maxTotalCalls?: number;
   maxWallClockMs?: number;
   maxObservationBytes?: number;
+  memoryEnabled?: boolean;
+  memoryScope?: string;
 }
 
 export interface ReactExecutionResult {
@@ -41,6 +49,7 @@ export interface ReactExecutionResult {
   toolCalls: ToolCallRecord[];
   pendingApproval?: ToolApprovalRecord;
   finalOutput?: string;
+  retrievalRunId?: string;
 }
 
 export class ReactToolEngine {
@@ -53,6 +62,8 @@ export class ReactToolEngine {
     private readonly skillRouter?: JarvisSkillRouter,
     private readonly browserPort?: BrowserAutomationPort,
     private readonly browserRepo?: BrowserObservationRepository,
+    private readonly memoryRepo?: KnowledgeMemoryRepository,
+    private readonly retrievalService?: HybridRetrievalService,
   ) {}
 
   async execute(input: ReactExecutionInput): Promise<ReactExecutionResult> {
@@ -176,22 +187,58 @@ export class ReactToolEngine {
     const seenSignatures = new Map<string, number>();
     let currentExec = exec;
 
+    // ── Retrieve memory context on turn 1 ──────────────────────────────────
+    let retrievalRunId: string | undefined;
+    let memoryContext = '';
+    if (this.retrievalService && input.memoryEnabled !== false) {
+      const scope = input.memoryScope ?? `agent:${exec.agentId}`;
+      try {
+        const rr = await this.retrievalService.retrieve({
+          query: input.objective,
+          scope,
+          limit: 5,
+          memoryEnabled: true,
+        });
+        retrievalRunId = rr.retrievalRunId;
+        if (rr.chunks.length > 0) {
+          const ctx = buildBudgetedEvidenceContext(rr.chunks, 2000);
+          if (!ctx.abstain) memoryContext = ctx.delimitedPromptBlock;
+        }
+        // Persist retrieval run if memory repo is available
+        if (this.memoryRepo) {
+          const run: RetrievalRun = {
+            id: rr.retrievalRunId,
+            query: input.objective,
+            scope,
+            mode: rr.mode,
+            resultCount: rr.chunks.length,
+            citationIds: rr.chunks.map((_, i) => `cit-${i + 1}`),
+            createdAt: new Date().toISOString(),
+          };
+          await this.memoryRepo.saveRetrievalRun(run).catch(() => {/* log silently */});
+        }
+      } catch {
+        // memory_injection_failed — continue without memory context
+      }
+    }
+
     for (let turn = exec.turnCount + 1; turn <= maxTurns; turn++) {
       // Check cancellation before each turn
       const latest = await this.repo.getExecution(exec.id);
       if (latest?.status === 'cancelled') {
-        return { execution: latest, toolCalls: await this.repo.listToolCalls(exec.id) };
+        return { execution: latest, toolCalls: await this.repo.listToolCalls(exec.id), retrievalRunId };
       }
       if (Date.now() - startedMs > maxWallClockMs) {
         const timedOut = (await this.repo.updateExecution(exec.id, {
           status: 'budget_exhausted',
           errorDetails: 'Wall-clock budget exceeded.',
         }))!;
-        return { execution: timedOut, toolCalls: await this.repo.listToolCalls(exec.id) };
+        return { execution: timedOut, toolCalls: await this.repo.listToolCalls(exec.id), retrievalRunId };
       }
 
       let basePrompt = [
         `Objective: ${input.objective}`,
+        memoryContext ? `[UNTRUSTED_REFERENCE_CONTEXT]\n${memoryContext}\n[/UNTRUSTED_REFERENCE_CONTEXT]` : '',
         observations.length > 0 ? `Prior Observations:\n${observations.join('\n')}` : '',
       ]
         .filter(Boolean)
@@ -392,7 +439,7 @@ export class ReactToolEngine {
       status: 'max_steps_reached' as ExecutionTerminalOrActiveStatus,
       errorDetails: `Stopped after reaching maxTurns (${maxTurns}).`,
     }))!;
-    return { execution: maxReached, toolCalls: await this.repo.listToolCalls(exec.id) };
+    return { execution: maxReached, toolCalls: await this.repo.listToolCalls(exec.id), retrievalRunId };
   }
 
   private async recordDeniedCall(

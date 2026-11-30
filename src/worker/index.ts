@@ -53,6 +53,9 @@ import {
   buildEvidenceContext,
   chunkStructuredText,
   sha256Hex,
+  HybridRetrievalService,
+  NullEmbeddingProvider,
+  NullVectorSearchStore,
 } from '../core/knowledgeMemoryEngine';
 import {
   BUILTIN_GRADERS,
@@ -898,6 +901,13 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   const toolExecRepo = env.DB ? new D1ToolExecutionRepository(env.DB) : memToolExecRepo;
   const browserObsRepo = env.DB ? new D1BrowserObservationRepository(env.DB) : memBrowserObsRepo;
   const activeBrowserAdapter = resolveBrowserAdapter(env);
+  const knowledgeRepoForReact = env.DB ? new D1KnowledgeMemoryRepository(env.DB) : memKnowledgeRepo;
+  const retrievalService = new HybridRetrievalService(
+    knowledgeRepoForReact,
+    new NullEmbeddingProvider(),
+    new NullVectorSearchStore(),
+    async (ids) => knowledgeRepoForReact.getChunksByIds(ids),
+  );
   const reactEngine = new ReactToolEngine(
     aiAdapter,
     cap03ToolRegistry,
@@ -907,6 +917,8 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
     reqSkillRouter,
     activeBrowserAdapter,
     browserObsRepo,
+    knowledgeRepoForReact,
+    retrievalService,
   );
 
   if (path === '/api/browser/health' && request.method === 'GET') {
@@ -1036,6 +1048,8 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
         reqSkillRouter,
         activeBrowserAdapter,
         browserObsRepo,
+        knowledgeRepoForReact,
+        retrievalService,
       );
     }
     const result = await engineForRequest.execute({
@@ -1202,20 +1216,25 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
       return json({ error: 'title, content, and scope are required.' }, 400);
     }
     const contentHash = await sha256Hex(body.content);
+    // Idempotency: same hash in same scope → return existing
     const existing = await knowledgeRepo.getSourceByHash(body.scope, contentHash);
     if (existing) {
       return json({ source: existing, deduplicated: true }, 200);
     }
+    const origin = body.origin ?? 'owner_upload';
+    // Versioning: check if same origin already exists in this scope
+    const prevSource = await knowledgeRepo.getActiveSourceByOrigin(body.scope, origin);
+    const newVersion = prevSource ? prevSource.version + 1 : 1;
     const sourceId = `src-${crypto.randomUUID()}`;
     const now = new Date().toISOString();
     const source = {
       id: sourceId,
       title: body.title,
       sourceType: body.sourceType ?? 'markdown',
-      origin: body.origin ?? 'owner_upload',
+      origin,
       scope: body.scope,
       trustLabel: 'untrusted_reference' as const,
-      version: 1,
+      version: newVersion,
       contentHash,
       status: 'ready' as const,
       createdAt: now,
@@ -1226,7 +1245,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
       rawChunks.map(async (c, seq) => ({
         id: `chk-${crypto.randomUUID()}`,
         sourceId,
-        sourceVersion: 1,
+        sourceVersion: newVersion,
         scope: body.scope!,
         seq,
         headingPath: c.headingPath,
@@ -1236,7 +1255,22 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
       })),
     );
     await knowledgeRepo.saveChunks(chunks);
-    return json({ source, chunkCount: chunks.length, deduplicated: false }, 201);
+    // Delete stale chunks from previous versions
+    if (prevSource) {
+      await knowledgeRepo.deleteStaleChunks(prevSource.id, newVersion, body.scope);
+    }
+    return json({ source, chunkCount: chunks.length, deduplicated: false, version: newVersion }, 201);
+  }
+
+  // Source deletion by ID
+  const knowledgeDeleteMatch = path.match(/^\/api\/knowledge\/sources\/([^/]+)\/delete$/);
+  if (knowledgeDeleteMatch && request.method === 'POST') {
+    const sourceId = knowledgeDeleteMatch[1];
+    const body = (await request.json().catch(() => ({}))) as { scope?: string };
+    const scope = body.scope ?? 'project:default';
+    const deleted = await knowledgeRepo.deleteSource(sourceId, scope);
+    if (!deleted) return json({ error: 'Source not found or already deleted.' }, 404);
+    return json({ deleted: true, sourceId });
   }
 
   if (path === '/api/knowledge/search' && request.method === 'GET') {

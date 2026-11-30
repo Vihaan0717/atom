@@ -245,7 +245,8 @@ describe('CAP-02 — D1 Skill & Quota Persistence, Async Hash Approval & Progres
     expect(await guard2.canConsumeAsync(900, '2026-11-30')).toBe(true);
 
     // Over-limit blocks MockModelAdapter / GeminiModelAdapter cleanly
-    await guard2.recordAsync(500, { idempotencyKey: 'fill-limit', utcDate: new Date().toISOString().slice(0, 10) });
+    const limitGuard = new QuotaGuard(500, new D1QuotaRepository(db));
+    await limitGuard.recordAsync(500, { idempotencyKey: 'fill-limit', utcDate: new Date().toISOString().slice(0, 10) });
     const adapter = new MockModelAdapter(new QuotaGuard(500, new D1QuotaRepository(db)));
     const paused = await adapter.generate({ agentId: 'developer', prompt: 'blocked by daily limit' });
     expect(paused.pausedForQuota).toBe(true);

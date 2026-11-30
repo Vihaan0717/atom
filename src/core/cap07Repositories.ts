@@ -9,7 +9,11 @@ import type {
 export interface KnowledgeMemoryRepository {
   saveSource(source: KnowledgeSource): Promise<void>;
   getSourceByHash(scope: string, contentHash: string): Promise<KnowledgeSource | null>;
+  getSourceById(id: string): Promise<KnowledgeSource | null>;
+  getActiveSourceByOrigin(scope: string, origin: string): Promise<KnowledgeSource | null>;
   saveChunks(chunks: KnowledgeChunk[]): Promise<void>;
+  deleteStaleChunks(sourceId: string, activeVersion: number, scope: string): Promise<void>;
+  getChunksByIds(ids: string[]): Promise<KnowledgeChunk[]>;
   searchLexical(query: string, scope: string, limit?: number): Promise<KnowledgeChunk[]>;
   deleteSource(sourceId: string, scope: string): Promise<boolean>;
   saveMemory(record: MemoryRecord): Promise<void>;
@@ -17,6 +21,7 @@ export interface KnowledgeMemoryRepository {
   supersedeMemory(oldId: string, newId: string, scope: string): Promise<boolean>;
   deleteMemory(id: string, scope: string): Promise<boolean>;
   saveRetrievalRun(run: RetrievalRun): Promise<void>;
+  getMemoryByHash(scope: string, contentHash: string): Promise<MemoryRecord | null>;
 }
 
 export class InMemoryKnowledgeMemoryRepository implements KnowledgeMemoryRepository {
@@ -36,8 +41,34 @@ export class InMemoryKnowledgeMemoryRepository implements KnowledgeMemoryReposit
     return null;
   }
 
+  async getSourceById(id: string): Promise<KnowledgeSource | null> {
+    return this.sources.get(id) ?? null;
+  }
+
+  async getActiveSourceByOrigin(scope: string, origin: string): Promise<KnowledgeSource | null> {
+    let best: KnowledgeSource | null = null;
+    for (const s of this.sources.values()) {
+      if (s.scope === scope && s.origin === origin && s.status === 'ready') {
+        if (!best || s.version > best.version) best = s;
+      }
+    }
+    return best;
+  }
+
   async saveChunks(chunks: KnowledgeChunk[]): Promise<void> {
     for (const c of chunks) this.chunks.set(c.id, c);
+  }
+
+  async deleteStaleChunks(sourceId: string, activeVersion: number, scope: string): Promise<void> {
+    for (const [cid, c] of this.chunks.entries()) {
+      if (c.sourceId === sourceId && c.scope === scope && c.sourceVersion < activeVersion) {
+        this.chunks.delete(cid);
+      }
+    }
+  }
+
+  async getChunksByIds(ids: string[]): Promise<KnowledgeChunk[]> {
+    return ids.map((id) => this.chunks.get(id)).filter(Boolean) as KnowledgeChunk[];
   }
 
   async searchLexical(query: string, scope: string, limit = 5): Promise<KnowledgeChunk[]> {
@@ -94,6 +125,13 @@ export class InMemoryKnowledgeMemoryRepository implements KnowledgeMemoryReposit
   async saveRetrievalRun(run: RetrievalRun): Promise<void> {
     this.retrievalRuns.set(run.id, run);
   }
+
+  async getMemoryByHash(scope: string, contentHash: string): Promise<MemoryRecord | null> {
+    for (const m of this.memories.values()) {
+      if (m.scope === scope && m.contentHash === contentHash && m.lifecycleState !== 'deleted') return m;
+    }
+    return null;
+  }
 }
 
 export class D1KnowledgeMemoryRepository implements KnowledgeMemoryRepository {
@@ -120,12 +158,7 @@ export class D1KnowledgeMemoryRepository implements KnowledgeMemoryRepository {
       .run();
   }
 
-  async getSourceByHash(scope: string, contentHash: string): Promise<KnowledgeSource | null> {
-    const r = await this.db
-      .prepare(`SELECT * FROM knowledge_sources WHERE scope = ? AND content_hash = ? AND status = 'ready' LIMIT 1`)
-      .bind(scope, contentHash)
-      .first<Record<string, unknown>>();
-    if (!r) return null;
+  private mapSource(r: Record<string, unknown>): KnowledgeSource {
     return {
       id: String(r.id),
       title: String(r.title),
@@ -138,6 +171,30 @@ export class D1KnowledgeMemoryRepository implements KnowledgeMemoryRepository {
       status: String(r.status) as KnowledgeSource['status'],
       createdAt: String(r.created_at),
     };
+  }
+
+  async getSourceByHash(scope: string, contentHash: string): Promise<KnowledgeSource | null> {
+    const r = await this.db
+      .prepare(`SELECT * FROM knowledge_sources WHERE scope = ? AND content_hash = ? AND status = 'ready' LIMIT 1`)
+      .bind(scope, contentHash)
+      .first<Record<string, unknown>>();
+    return r ? this.mapSource(r) : null;
+  }
+
+  async getSourceById(id: string): Promise<KnowledgeSource | null> {
+    const r = await this.db
+      .prepare(`SELECT * FROM knowledge_sources WHERE id = ? LIMIT 1`)
+      .bind(id)
+      .first<Record<string, unknown>>();
+    return r ? this.mapSource(r) : null;
+  }
+
+  async getActiveSourceByOrigin(scope: string, origin: string): Promise<KnowledgeSource | null> {
+    const r = await this.db
+      .prepare(`SELECT * FROM knowledge_sources WHERE scope = ? AND origin = ? AND status = 'ready' ORDER BY version DESC LIMIT 1`)
+      .bind(scope, origin)
+      .first<Record<string, unknown>>();
+    return r ? this.mapSource(r) : null;
   }
 
   async saveChunks(chunks: KnowledgeChunk[]): Promise<void> {
@@ -156,6 +213,45 @@ export class D1KnowledgeMemoryRepository implements KnowledgeMemoryRepository {
     }
   }
 
+  async deleteStaleChunks(sourceId: string, activeVersion: number, scope: string): Promise<void> {
+    await this.db
+      .prepare(
+        `DELETE FROM knowledge_chunks_fts WHERE chunk_id IN (
+           SELECT id FROM knowledge_chunks WHERE source_id = ? AND scope = ? AND source_version < ?
+         )`,
+      )
+      .bind(sourceId, scope, activeVersion)
+      .run();
+    await this.db
+      .prepare(`DELETE FROM knowledge_chunks WHERE source_id = ? AND scope = ? AND source_version < ?`)
+      .bind(sourceId, scope, activeVersion)
+      .run();
+  }
+
+  async getChunksByIds(ids: string[]): Promise<KnowledgeChunk[]> {
+    if (ids.length === 0) return [];
+    const placeholders = ids.map(() => '?').join(',');
+    const res = await this.db
+      .prepare(`SELECT * FROM knowledge_chunks WHERE id IN (${placeholders})`)
+      .bind(...ids)
+      .all();
+    return (res.results ?? []).map(this.mapChunk);
+  }
+
+  private mapChunk(r: Record<string, unknown>): KnowledgeChunk {
+    return {
+      id: String(r.id),
+      sourceId: String(r.source_id),
+      sourceVersion: Number(r.source_version),
+      scope: String(r.scope),
+      seq: Number(r.seq),
+      headingPath: String(r.heading_path),
+      textContent: String(r.text_content),
+      textHash: String(r.text_hash),
+      createdAt: String(r.created_at),
+    };
+  }
+
   async searchLexical(query: string, scope: string, limit = 5): Promise<KnowledgeChunk[]> {
     const safeTokens = query
       .replace(/[^a-zA-Z0-9_\s-]/g, ' ')
@@ -170,24 +266,15 @@ export class D1KnowledgeMemoryRepository implements KnowledgeMemoryRepository {
       .prepare(
         `SELECT kc.* FROM knowledge_chunks_fts fts
          JOIN knowledge_chunks kc ON kc.id = fts.chunk_id
-         WHERE knowledge_chunks_fts MATCH ? AND fts.scope = ?
+         JOIN knowledge_sources ks ON ks.id = kc.source_id
+         WHERE knowledge_chunks_fts MATCH ? AND fts.scope = ? AND ks.status = 'ready'
          ORDER BY bm25(knowledge_chunks_fts)
          LIMIT ?`,
       )
       .bind(ftsQuery, scope, limit)
       .all();
 
-    return (res.results ?? []).map((r: Record<string, unknown>) => ({
-      id: String(r.id),
-      sourceId: String(r.source_id),
-      sourceVersion: Number(r.source_version),
-      scope: String(r.scope),
-      seq: Number(r.seq),
-      headingPath: String(r.heading_path),
-      textContent: String(r.text_content),
-      textHash: String(r.text_hash),
-      createdAt: String(r.created_at),
-    }));
+    return (res.results ?? []).map((r: Record<string, unknown>) => this.mapChunk(r));
   }
 
   async deleteSource(sourceId: string, scope: string): Promise<boolean> {
@@ -273,5 +360,26 @@ export class D1KnowledgeMemoryRepository implements KnowledgeMemoryRepository {
       )
       .bind(run.id, run.query, run.scope, run.mode, run.resultCount, JSON.stringify(run.citationIds), run.createdAt)
       .run();
+  }
+
+  async getMemoryByHash(scope: string, contentHash: string): Promise<MemoryRecord | null> {
+    const r = await this.db
+      .prepare(`SELECT * FROM memory_records WHERE scope = ? AND content_hash = ? AND lifecycle_state != 'deleted' LIMIT 1`)
+      .bind(scope, contentHash)
+      .first<Record<string, unknown>>();
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      category: String(r.category) as MemoryCategory,
+      scope: String(r.scope),
+      lifecycleState: String(r.lifecycle_state) as MemoryRecord['lifecycleState'],
+      content: String(r.content),
+      contentHash: String(r.content_hash),
+      provenanceJson: String(r.provenance_json),
+      confidenceLabel: String(r.confidence_label) as MemoryRecord['confidenceLabel'],
+      supersededBy: r.superseded_by ? String(r.superseded_by) : undefined,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
   }
 }

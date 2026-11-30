@@ -13,3 +13,7 @@
 - [x] **CAP-02**: D1 Skill & Quota Persistence, Async Hash Approval, and Progressive Injection (`docs/CAP_02_VERIFICATION_REPORT.md`)
 - [x] **CAP-03**: Bounded ReAct Tool Execution Engine (`docs/CAP_03_VERIFICATION_REPORT.md`)
 - [x] **CAP-04**: Browser Observation Port, Security Allowlist & D1 Evidence (`docs/CAP_04_VERIFICATION_REPORT.md`)
+- [x] **CAP-05**: Frontend Design Intelligence, Design System Tokens & Automated UI Quality Gates (`docs/CAP_05_VERIFICATION_REPORT.md`)
+- [x] **CAP-06**: Evaluation Infrastructure, Regression Prevention & Improvement Proposals (`docs/CAP_06_VERIFICATION_REPORT.md`)
+- [x] **CAP-07**: Persistent Agent Memory, Knowledge Ingestion & Evidence Grounding (`docs/CAP_07_VERIFICATION_REPORT.md`)
+- [x] **CAP-07.1**: Hybrid Retrieval, Evidence-Grounded RAG & Runtime Agent Memory Integration (`docs/CAP_07_1_VERIFICATION_REPORT.md`)
