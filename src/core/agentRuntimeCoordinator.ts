@@ -4,6 +4,7 @@ import type { TaskRepository } from './repositories';
 import type { HybridRetrievalService } from './knowledgeMemoryEngine';
 import type { ToolExecutionRepository } from './cap03Repositories';
 import type { LearningProposalEngine } from './learningProposalEngine';
+import type { ModelRouter, RoutingDecision } from './modelRouter';
 
 export type TaskLifecycleState =
   | 'RECEIVED'
@@ -29,6 +30,7 @@ export interface TaskLifecycleRecord {
   constraints: string[];
   acceptanceCriteria: string[];
   checkpointData?: Record<string, unknown>;
+  routingDecision?: RoutingDecision;
   executionId?: string;
   retrievalRunId?: string;
   retryCount: number;
@@ -103,6 +105,7 @@ export class AgentRuntimeCoordinator {
     private readonly retrievalService?: HybridRetrievalService,
     private readonly toolExecRepo?: ToolExecutionRepository,
     private readonly learningEngine?: LearningProposalEngine,
+    private readonly modelRouter?: ModelRouter,
   ) {}
 
   async submitTask(input: CoordinatorTaskInput): Promise<TaskLifecycleRecord> {
@@ -126,8 +129,18 @@ export class AgentRuntimeCoordinator {
     };
     await this.lifecycleRepo.saveRecord(initialRecord);
 
-    // 2. TRIAGED - assign default agent or route
-    const triaged = await this.lifecycleRepo.updateState(taskId, 'TRIAGED');
+    // 2. TRIAGED - route through ModelRouter if present
+    let routingDecision: RoutingDecision | undefined;
+    if (this.modelRouter) {
+      routingDecision = await this.modelRouter.route({
+        taskObjective: input.objective,
+        agentId,
+      });
+    }
+
+    const triaged = await this.lifecycleRepo.updateState(taskId, 'TRIAGED', {
+      routingDecision,
+    });
 
     // 3. PLANNED - validate parameters and formulate execution criteria
     const planned = await this.lifecycleRepo.updateState(taskId, 'PLANNED', {
