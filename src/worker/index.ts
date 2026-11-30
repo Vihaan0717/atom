@@ -54,6 +54,8 @@ import {
   D1KnowledgeMemoryRepository,
   InMemoryKnowledgeMemoryRepository,
 } from '../core/cap07Repositories';
+import { D1LearningRepository } from '../core/learningRepositories';
+import { LearningProposalEngine } from '../core/learningProposalEngine';
 import { PlacesDiscoveryService } from '../core/placesDiscovery';
 import { VoiceIntentRouter } from '../core/voiceIntentRouter';
 import { D1VoiceRepository } from '../core/voiceRepositories';
@@ -1412,6 +1414,66 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   const voiceRepo = new D1VoiceRepository(env.DB);
   const voiceIntentRouter = new VoiceIntentRouter();
   const placesDiscoveryService = new PlacesDiscoveryService();
+
+  const learningRepo = new D1LearningRepository(env.DB);
+  const learningEngine = new LearningProposalEngine(learningRepo, knowledgeRepo);
+
+  if (path === '/api/learning/proposals' && request.method === 'GET') {
+    const scope = url.searchParams.get('scope') || undefined;
+    const status = (url.searchParams.get('status') as any) || undefined;
+    const proposals = await learningRepo.listProposals(scope, status);
+    return json({ proposals }, 200);
+  }
+
+  const proposalActionMatch = path.match(/^\/api\/learning\/proposals\/([^/]+)\/(approve|reject|supersede)$/);
+  if (proposalActionMatch && request.method === 'POST') {
+    const proposalId = proposalActionMatch[1];
+    const action = proposalActionMatch[2];
+    const body = (await request.json().catch(() => ({}))) as {
+      reason?: string;
+      promotedTargetId?: string;
+      promotedTargetType?: string;
+    };
+
+    let targetStatus: any = 'APPROVED';
+    if (action === 'reject') targetStatus = 'REJECTED';
+    else if (action === 'supersede') targetStatus = 'SUPERSEDED';
+
+    try {
+      const updated = await learningEngine.transitionProposal(proposalId, targetStatus, {
+        reviewer: auth.user ?? 'owner',
+        rejectionReason: body.reason,
+        promotedTargetId: body.promotedTargetId,
+        promotedTargetType: body.promotedTargetType,
+      });
+      return json({ proposal: updated }, 200);
+    } catch (err) {
+      return json({ error: (err as Error).message }, 400);
+    }
+  }
+
+  if (path === '/api/learning/proposals/ingest' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as any;
+    if (!body.taskId || !body.objective) {
+      return json({ error: 'taskId and objective required.' }, 400);
+    }
+
+    const result = await learningEngine.ingestExperience({
+      taskId: body.taskId,
+      executionId: body.executionId,
+      agentId: body.agentId ?? 'jarvis',
+      scope: body.scope,
+      objective: body.objective,
+      outcome: body.outcome ?? 'success',
+      toolCallCount: body.toolCallCount ?? 0,
+      tokensUsed: body.tokensUsed ?? 0,
+      errorDetails: body.errorDetails,
+      verifiedFixApplied: body.verifiedFixApplied,
+      rawTrace: body.rawTrace,
+    });
+
+    return json(result, 200);
+  }
 
   if (path === '/api/voice/intent/route' && request.method === 'POST') {
     const body = (await request.json().catch(() => ({}))) as {

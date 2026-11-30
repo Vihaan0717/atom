@@ -3,6 +3,7 @@ import type { ReactToolEngine, ReactExecutionResult, ReactExecutionInput } from 
 import type { TaskRepository } from './repositories';
 import type { HybridRetrievalService } from './knowledgeMemoryEngine';
 import type { ToolExecutionRepository } from './cap03Repositories';
+import type { LearningProposalEngine } from './learningProposalEngine';
 
 export type TaskLifecycleState =
   | 'RECEIVED'
@@ -101,6 +102,7 @@ export class AgentRuntimeCoordinator {
     private readonly taskRepo?: TaskRepository,
     private readonly retrievalService?: HybridRetrievalService,
     private readonly toolExecRepo?: ToolExecutionRepository,
+    private readonly learningEngine?: LearningProposalEngine,
   ) {}
 
   async submitTask(input: CoordinatorTaskInput): Promise<TaskLifecycleRecord> {
@@ -199,6 +201,21 @@ export class AgentRuntimeCoordinator {
       const completed = await this.lifecycleRepo.updateState(taskId, 'COMPLETED', {
         finalOutput: execResult.finalOutput,
       });
+
+      // Non-blocking learning pipeline post-task hook
+      if (this.learningEngine) {
+        await this.learningEngine.ingestExperience({
+          taskId,
+          executionId: execResult.execution.id,
+          agentId: record.agentId,
+          scope: inputOptions?.memoryScope ?? `agent:${record.agentId}`,
+          objective: record.objective,
+          outcome: 'success',
+          toolCallCount: execResult.execution.toolCallCount,
+          tokensUsed: execResult.execution.tokensUsed,
+        }).catch(() => null);
+      }
+
       return { record: completed!, result: execResult };
     }
 
@@ -222,6 +239,21 @@ export class AgentRuntimeCoordinator {
       const failed = await this.lifecycleRepo.updateState(taskId, 'FAILED', {
         errorDetails: execResult.execution.errorDetails ?? 'Execution blocked by security policy.',
       });
+
+      if (this.learningEngine) {
+        this.learningEngine.ingestExperience({
+          taskId,
+          executionId: execResult.execution.id,
+          agentId: record.agentId,
+          scope: inputOptions?.memoryScope ?? `agent:${record.agentId}`,
+          objective: record.objective,
+          outcome: 'failed',
+          toolCallCount: execResult.execution.toolCallCount,
+          tokensUsed: execResult.execution.tokensUsed,
+          errorDetails: execResult.execution.errorDetails ?? 'Policy violation',
+        }).catch(() => null);
+      }
+
       return { record: failed!, result: execResult };
     }
 
