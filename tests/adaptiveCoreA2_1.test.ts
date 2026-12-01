@@ -174,7 +174,7 @@ describe('Milestone A2.1: Sidecar Loopback Isolation & Ollama Offline Behavior',
     port: 11442,
     host: '127.0.0.1',
     authToken: token,
-    ollamaEndpoint: 'http://127.0.0.1:11434',
+    ollamaEndpoint: 'http://127.0.0.1:11499', // Guaranteed offline port
   });
 
   it('reports upstreamOllama as unreachable without throwing when Ollama is offline', async () => {
@@ -191,7 +191,7 @@ describe('Milestone A2.1: Sidecar Loopback Isolation & Ollama Offline Behavior',
   });
 
   it('enforces single-concurrency mutex lock on /chat', async () => {
-    const router = new ModelRouter(makeMockAI('ok'), new OllamaLocalModelAdapter());
+    const router = new ModelRouter(makeMockAI('ok'), new OllamaLocalModelAdapter('http://127.0.0.1:11499'));
     const decision = await router.route({
       taskObjective: 'Local task while Ollama is offline',
       agentId: 'jarvis',
