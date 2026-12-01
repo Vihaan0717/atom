@@ -10,6 +10,7 @@ import type { AIRequest, AIResponse, GeminiFunctionCall } from './types';
 export interface LocalGatewayRequest extends AIRequest {
   model: string;
   stream?: boolean;
+  think?: boolean;
   timeoutMs?: number;
   jsonSchema?: Record<string, unknown>;
   temperature?: number;
@@ -21,6 +22,7 @@ export interface LocalGatewayResponse extends AIResponse {
   generationTimeMs?: number;
   promptTokens?: number;
   completionTokens?: number;
+  tokensPerSecond?: number;
 }
 
 export interface LocalModelProviderAdapter extends AIProviderAdapter {
@@ -108,6 +110,10 @@ export class OllamaLocalModelAdapter implements LocalModelProviderAdapter {
       payload.format = request.jsonSchema;
     }
 
+    if (request.think !== undefined) {
+      payload.think = request.think;
+    }
+
     try {
       const url = `${this.endpoint.replace(/\/$/, '')}/api/chat`;
       const res = await fetch(url, {
@@ -166,6 +172,12 @@ export class OllamaLocalModelAdapter implements LocalModelProviderAdapter {
         }
       }
 
+      const evalDurationNs = (data as any).eval_duration as number | undefined;
+      const tokensPerSecond =
+        data.eval_count && evalDurationNs && evalDurationNs > 0
+          ? Number(((data.eval_count / evalDurationNs) * 1e9).toFixed(2))
+          : undefined;
+
       return {
         provider: 'mock',
         content,
@@ -175,6 +187,7 @@ export class OllamaLocalModelAdapter implements LocalModelProviderAdapter {
         latencyMs,
         promptTokens: data.prompt_eval_count,
         completionTokens: data.eval_count,
+        tokensPerSecond,
         generationTimeMs: data.total_duration ? Math.round(data.total_duration / 1e6) : undefined,
         modelLoadTimeMs: data.load_duration ? Math.round(data.load_duration / 1e6) : undefined,
       };
