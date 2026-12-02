@@ -38,6 +38,42 @@ export interface TelephonyProvider {
   placeAuthorizedCall(req: OutboundCallRequest): Promise<OutboundCallResult>;
 }
 
+/**
+ * Single-use, short-lived, destination+message-bound Consent Token Manager.
+ * Prevents replay, expiry, or repurposing a token for a different number or message.
+ */
+export class ConsentTokenManager {
+  private tokens = new Map<string, {
+    recipientPhone: string;
+    scriptedMessage: string;
+    expiresAtMs: number;
+    used: boolean;
+  }>();
+
+  public issueToken(recipientPhone: string, scriptedMessage: string, ttlMs: number = 120_000): string {
+    const token = `consent_${crypto.randomUUID()}`;
+    this.tokens.set(token, {
+      recipientPhone,
+      scriptedMessage,
+      expiresAtMs: Date.now() + ttlMs,
+      used: false,
+    });
+    return token;
+  }
+
+  public consumeToken(token: string, recipientPhone: string, scriptedMessage: string): { valid: boolean; reason?: string } {
+    const record = this.tokens.get(token);
+    if (!record) return { valid: false, reason: 'Consent token not found.' };
+    if (record.used) return { valid: false, reason: 'Consent token already consumed (replay denied).' };
+    if (Date.now() > record.expiresAtMs) return { valid: false, reason: 'Consent token expired.' };
+    if (record.recipientPhone !== recipientPhone || record.scriptedMessage !== scriptedMessage) {
+      return { valid: false, reason: 'Consent token binding mismatch (phone or message altered).' };
+    }
+    record.used = true;
+    return { valid: true };
+  }
+}
+
 export class MockTelephonyProvider implements TelephonyProvider {
   readonly providerId = 'mock_exotel_compatible';
   private simulatedReply = 'Yes, we deliver to 500081 in 30 minutes. Medium paneer pizza is ₹349.';

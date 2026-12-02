@@ -44,6 +44,41 @@ export class MockSpeechProvider implements SpeechToTextProvider, TextToSpeechPro
   }
 }
 
+/**
+ * Sarvam AI Speech Adapter (saaras:v4 STT / bulbul:v4-flash TTS).
+ * Fails closed with BLOCKED_CONFIGURATION unless explicitly enabled and keyed.
+ */
+export class SarvamSpeechAdapter implements SpeechToTextProvider, TextToSpeechProvider {
+  readonly providerId = 'sarvam_saaras_v4_bulbul_v4';
+
+  constructor(
+    private readonly apiKey?: string,
+    private readonly liveTestsEnabled: boolean = false
+  ) {}
+
+  async transcribe(_audioChunk: Uint8Array | string, _languageHint?: SupportedVoiceLanguage): Promise<{
+    text: string;
+    detectedLanguage: SupportedVoiceLanguage;
+    confidence: number;
+  }> {
+    if (!this.liveTestsEnabled || !this.apiKey) {
+      throw new Error('BLOCKED_CONFIGURATION: Sarvam STT requires VOICE_LIVE_PROVIDER_TESTS=true and SARVAM_API_KEY.');
+    }
+    throw new Error('BLOCKED_CONFIGURATION: Live Sarvam WebSocket streaming requires owner-authorized runtime.');
+  }
+
+  async synthesize(_text: string, _language: SupportedVoiceLanguage): Promise<{
+    audioBytes: number;
+    durationMs: number;
+    cancelled: boolean;
+  }> {
+    if (!this.liveTestsEnabled || !this.apiKey) {
+      throw new Error('BLOCKED_CONFIGURATION: Sarvam TTS requires VOICE_LIVE_PROVIDER_TESTS=true and SARVAM_API_KEY.');
+    }
+    throw new Error('BLOCKED_CONFIGURATION: Live Sarvam TTS requires owner-authorized runtime.');
+  }
+}
+
 export class VoiceSessionManager {
   private speaking = false;
   private bargeInTriggered = false;
