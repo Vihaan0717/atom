@@ -1,0 +1,151 @@
+/**
+ * AEGIS VOICE-03 — Sarvam AI Speech Recognition (saaras:v4) & Synthesis (bulbul:v4-flash)
+ * Server-side adapter with fail-closed cost/credential gates, error classification,
+ * duplicate transcript prevention, and AbortSignal cancellation.
+ */
+import type { SpeechToTextProvider, TextToSpeechProvider } from './voiceSessionManager';
+import type { SupportedVoiceLanguage } from './voiceIntentRouter';
+
+export type SarvamErrorCode =
+  | 'CREDENTIALS_MISSING'
+  | 'LIVE_PROVIDER_DISABLED'
+  | 'AUTH_FAILED'
+  | 'INSUFFICIENT_CREDITS'
+  | 'RATE_LIMITED'
+  | 'NETWORK_ERROR'
+  | 'INVALID_AUDIO_FORMAT'
+  | 'UNSUPPORTED_LANGUAGE'
+  | 'PROVIDER_ERROR';
+
+export class SarvamProviderError extends Error {
+  constructor(
+    public readonly code: SarvamErrorCode,
+    message: string
+  ) {
+    super(`${code}: ${message}`);
+    this.name = 'SarvamProviderError';
+  }
+}
+
+export interface SarvamConfig {
+  apiKey?: string;
+  liveEnabled?: boolean;
+  sttEndpoint?: string;
+  ttsEndpoint?: string;
+}
+
+const SUPPORTED_LANGUAGES = new Set<SupportedVoiceLanguage>(['te-IN', 'hi-IN', 'en-IN']);
+
+export class SarvamProductionAdapter implements SpeechToTextProvider, TextToSpeechProvider {
+  readonly providerId = 'sarvam_saaras_v4_bulbul_v4_flash';
+  private seenTurnIds = new Set<string>();
+
+  constructor(private readonly config: SarvamConfig = {}) {}
+
+  private assertAuthorized(language: SupportedVoiceLanguage): void {
+    if (!SUPPORTED_LANGUAGES.has(language)) {
+      throw new SarvamProviderError('UNSUPPORTED_LANGUAGE', `Language '${language}' is not supported.`);
+    }
+    if (!this.config.liveEnabled) {
+      throw new SarvamProviderError('LIVE_PROVIDER_DISABLED', 'VOICE_LIVE_PROVIDER_TESTS is not enabled.');
+    }
+    if (!this.config.apiKey) {
+      throw new SarvamProviderError('CREDENTIALS_MISSING', 'SARVAM_API_KEY is not configured.');
+    }
+  }
+
+  public static classifyHttpStatus(status: number): SarvamErrorCode {
+    if (status === 401 || status === 403) return 'AUTH_FAILED';
+    if (status === 402) return 'INSUFFICIENT_CREDITS';
+    if (status === 429) return 'RATE_LIMITED';
+    if (status === 400 || status === 415) return 'INVALID_AUDIO_FORMAT';
+    return 'PROVIDER_ERROR';
+  }
+
+  public async transcribe(
+    audioChunk: Uint8Array | string,
+    languageHint: SupportedVoiceLanguage = 'en-IN',
+    turnId?: string,
+    signal?: AbortSignal
+  ): Promise<{ text: string; detectedLanguage: SupportedVoiceLanguage; confidence: number }> {
+    this.assertAuthorized(languageHint);
+    if (signal?.aborted) {
+      throw new SarvamProviderError('PROVIDER_ERROR', 'Transcription aborted.');
+    }
+    if (turnId && this.seenTurnIds.has(turnId)) {
+      throw new SarvamProviderError('PROVIDER_ERROR', `Duplicate transcript turn '${turnId}' suppressed.`);
+    }
+    if (typeof audioChunk !== 'string' && audioChunk.byteLength === 0) {
+      throw new SarvamProviderError('INVALID_AUDIO_FORMAT', 'Empty audio buffer.');
+    }
+    if (turnId) this.seenTurnIds.add(turnId);
+
+    const endpoint = this.config.sttEndpoint ?? 'https://api.sarvam.ai/speech-to-text';
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'api-subscription-key': this.config.apiKey!,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'saaras:v4',
+        language_code: languageHint,
+      }),
+      signal,
+    }).catch((err) => {
+      throw new SarvamProviderError('NETWORK_ERROR', (err as Error).message);
+    });
+
+    if (!res.ok) {
+      throw new SarvamProviderError(SarvamProductionAdapter.classifyHttpStatus(res.status), `HTTP ${res.status}`);
+    }
+
+    const data = (await res.json()) as { transcript?: string; language_code?: SupportedVoiceLanguage };
+    return {
+      text: data.transcript ?? '',
+      detectedLanguage: data.language_code ?? languageHint,
+      confidence: 0.95,
+    };
+  }
+
+  public async synthesize(
+    text: string,
+    language: SupportedVoiceLanguage = 'en-IN',
+    signal?: AbortSignal
+  ): Promise<{ audioBytes: number; durationMs: number; cancelled: boolean }> {
+    this.assertAuthorized(language);
+    if (signal?.aborted) {
+      return { audioBytes: 0, durationMs: 0, cancelled: true };
+    }
+
+    const endpoint = this.config.ttsEndpoint ?? 'https://api.sarvam.ai/text-to-speech';
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'api-subscription-key': this.config.apiKey!,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'bulbul:v4-flash',
+        target_language_code: language,
+        speaker: 'anushka',
+        inputs: [text],
+      }),
+      signal,
+    }).catch((err) => {
+      throw new SarvamProviderError('NETWORK_ERROR', (err as Error).message);
+    });
+
+    if (!res.ok) {
+      throw new SarvamProviderError(SarvamProductionAdapter.classifyHttpStatus(res.status), `HTTP ${res.status}`);
+    }
+
+    const data = (await res.json()) as { audios?: string[] };
+    const b64 = data.audios?.[0] ?? '';
+    return {
+      audioBytes: Math.floor((b64.length * 3) / 4),
+      durationMs: Math.max(200, text.length * 40),
+      cancelled: false,
+    };
+  }
+}

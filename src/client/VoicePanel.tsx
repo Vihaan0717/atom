@@ -2,6 +2,21 @@ import React, { useEffect, useRef, useState } from 'react';
 import { BrowserMicController, type MicState } from './voiceMicController';
 import { MockSpeechProvider, VoiceSessionManager } from '../core/voiceSessionManager';
 
+export type VoiceConversationState =
+  | 'idle'
+  | 'requesting_microphone'
+  | 'listening'
+  | 'processing_audio'
+  | 'transcribing'
+  | 'transcript_ready'
+  | 'reasoning'
+  | 'synthesizing'
+  | 'speaking'
+  | 'interrupted'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
 export interface VoicePanelProps {
   onTranscriptSubmit?: (text: string) => void;
 }

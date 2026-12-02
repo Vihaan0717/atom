@@ -1,0 +1,3 @@
+# AEGIS VOICE-03 — Security & Cost Review
+- Live Sarvam calls disabled by default (`VOICE_LIVE_PROVIDER_TESTS=true` + `SARVAM_API_KEY` required).
+- Error classification distinguishes `CREDENTIALS_MISSING`, `LIVE_PROVIDER_DISABLED`, `AUTH_FAILED`, `INSUFFICIENT_CREDITS`, `RATE_LIMITED`, `NETWORK_ERROR`, `INVALID_AUDIO_FORMAT`, `UNSUPPORTED_LANGUAGE`, and `PROVIDER_ERROR`.
