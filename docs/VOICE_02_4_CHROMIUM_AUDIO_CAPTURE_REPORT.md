@@ -1,0 +1,4 @@
+# AEGIS VOICE-02.4 — Chromium Audio Capture Report
+- **Test**: Headless Chromium on `127.0.0.1` with `--use-fake-device-for-media-stream`, `--use-fake-ui-for-media-stream`, `--use-file-for-fake-audio-capture=fake_mic_48k.wav`, `AudioContext.resume()`, and muted `GainNode -> destination`.
+- **Result**: `{"trackCount":1,"nonZeroCount":0,"maxAmp":0,"rms":0,"estFreqHz":0,"endedAfterStop":true}`.
+- **Honest Finding**: Windows headless Chromium without an active audio output hardware device does not clock `AudioContext.destination` for `--use-file-for-fake-audio-capture`. Track acquisition (`trackCount: 1`) and cleanup (`endedAfterStop: true`) are **`BROWSER_VERIFIED`**; non-zero live mic signal capture in headless Windows Chromium remains **`BLOCKED_EXTERNAL_DEPENDENCY`** (requires headed browser or virtual audio cable).

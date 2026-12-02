@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { BrowserMicController, type MicState } from './voiceMicController';
+import { MockSpeechProvider, VoiceSessionManager } from '../core/voiceSessionManager';
 
 export interface VoicePanelProps {
   onTranscriptSubmit?: (text: string) => void;
@@ -11,17 +12,39 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({ onTranscriptSubmit }) =>
     controllerRef.current = new BrowserMicController();
   }
 
+  const sessionRef = useRef<VoiceSessionManager | null>(null);
+  if (!sessionRef.current) {
+    const speech = new MockSpeechProvider();
+    sessionRef.current = new VoiceSessionManager(speech, speech);
+  }
+
   const [micState, setMicState] = useState<MicState>('idle');
+  const [processing, setProcessing] = useState(false);
+  const [transcript, setTranscript] = useState('');
+  const [responseText, setResponseText] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [fallbackText, setFallbackText] = useState('');
 
   useEffect(() => {
-    // Cleanup tracks on unmount; never auto-start capture on mount
     return () => {
       controllerRef.current?.cancelCapture();
       controllerRef.current?.stopPlayback();
     };
   }, []);
+
+  const processUtterance = async (text: string) => {
+    setProcessing(true);
+    setTranscript(text);
+    try {
+      const turn = await sessionRef.current!.handleUserTurn(text);
+      const reply = `Routed intent: ${turn.route.intent} (${turn.activeLanguage})`;
+      setResponseText(reply);
+      await sessionRef.current!.speakResponse(reply, turn.activeLanguage);
+      onTranscriptSubmit?.(text);
+    } finally {
+      setProcessing(false);
+    }
+  };
 
   const handleStart = async () => {
     setErrorMessage(null);
@@ -39,20 +62,23 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({ onTranscriptSubmit }) =>
 
   const handleCancel = () => {
     controllerRef.current!.cancelCapture();
+    controllerRef.current!.stopPlayback();
     setMicState(controllerRef.current!.getState());
+    setProcessing(false);
   };
 
-  const handleFallbackSubmit = (e: React.FormEvent) => {
+  const handleFallbackSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!fallbackText.trim()) return;
-    onTranscriptSubmit?.(fallbackText.trim());
+    const text = fallbackText.trim();
     setFallbackText('');
+    await processUtterance(text);
   };
 
   return (
     <section aria-label="Jarvis Voice Controls" className="voice-panel">
       <div role="status" aria-live="polite" data-testid="mic-status">
-        Microphone: <strong>{micState}</strong>
+        Microphone: <strong>{micState}</strong> {processing ? '(Processing...)' : ''}
       </div>
 
       {errorMessage && (
@@ -62,12 +88,7 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({ onTranscriptSubmit }) =>
       )}
 
       <div className="voice-controls">
-        <button
-          type="button"
-          onClick={handleStart}
-          disabled={micState === 'listening'}
-          aria-pressed={micState === 'listening'}
-        >
+        <button type="button" onClick={handleStart} disabled={micState === 'listening'} aria-pressed={micState === 'listening'}>
           Push to Talk
         </button>
         <button type="button" onClick={handleStop} disabled={micState !== 'listening'}>
@@ -77,6 +98,9 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({ onTranscriptSubmit }) =>
           Cancel
         </button>
       </div>
+
+      {transcript && <p data-testid="voice-transcript">You: {transcript}</p>}
+      {responseText && <p data-testid="voice-response">Jarvis: {responseText}</p>}
 
       <form onSubmit={handleFallbackSubmit}>
         <label htmlFor="voice-text-fallback">Text fallback</label>
