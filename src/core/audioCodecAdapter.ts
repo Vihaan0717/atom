@@ -39,3 +39,38 @@ export class AudioCodecValidator {
     return { valid: true };
   }
 }
+
+/**
+ * Deterministic Audio Converter: Float32Array -> PCM16LE and integer/linear downsampling.
+ */
+export class AudioConverter {
+  public static float32ToPcm16Le(samples: Float32Array): Uint8Array {
+    const out = new Uint8Array(samples.length * 2);
+    const view = new DataView(out.buffer);
+    for (let i = 0; i < samples.length; i++) {
+      const clamped = Math.max(-1, Math.min(1, samples[i]));
+      const int16 = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+      view.setInt16(i * 2, Math.round(int16), true);
+    }
+    return out;
+  }
+
+  public static downsamplePcm16Le(pcm16: Uint8Array, fromRate: number, toRate: 16000 | 8000): Uint8Array {
+    if (fromRate === toRate) return pcm16;
+    if (fromRate < toRate) {
+      throw new Error(`Upsampling from ${fromRate} to ${toRate} is not supported.`);
+    }
+    const inSamples = Math.floor(pcm16.byteLength / 2);
+    const ratio = fromRate / toRate;
+    const outSamples = Math.floor(inSamples / ratio);
+    const inView = new DataView(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
+    const out = new Uint8Array(outSamples * 2);
+    const outView = new DataView(out.buffer);
+
+    for (let i = 0; i < outSamples; i++) {
+      const srcIdx = Math.min(inSamples - 1, Math.floor(i * ratio));
+      outView.setInt16(i * 2, inView.getInt16(srcIdx * 2, true), true);
+    }
+    return out;
+  }
+}
