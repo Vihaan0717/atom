@@ -7,6 +7,8 @@
  * using design-system-tokens, glass/bento card families, and prefers-reduced-motion.
  */
 
+import { DesignTokenRegistry } from './designTokenRegistry';
+
 export interface CreativeCardItem {
   title: string;
   description: string;
@@ -193,4 +195,57 @@ ${cardsHtml}
   </footer>
 </body>
 </html>`;
+}
+
+/**
+ * Generates a complete multi-file React + Vite + TypeScript project
+ * consuming DesignTokenRegistry and AEGIS reusable components.
+ */
+export function generateReactSiteProject(spec: CreativeSiteSpec): Record<string, string> {
+  const tokenSet = DesignTokenRegistry.getThemeTokens(spec.theme);
+  const tokensCss = DesignTokenRegistry.toCssVariables(tokenSet);
+
+  const itemsJson = JSON.stringify(spec.items.slice(0, 6), null, 2);
+
+  return {
+    'package.json': JSON.stringify(
+      {
+        name: spec.project.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+        private: true,
+        type: 'module',
+        scripts: { dev: 'vite', build: 'vite build' },
+        dependencies: { react: '^19.0.0', 'react-dom': '^19.0.0' },
+        devDependencies: { '@vitejs/plugin-react': '^4.3.4', typescript: '^5.7.3', vite: '^6.0.11' },
+      },
+      null,
+      2
+    ),
+    'index.html': `<!DOCTYPE html>\n<html lang="en">\n<head>\n  <meta charset="UTF-8" />\n  <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n  <title>${escapeHtml(spec.project)}</title>\n</head>\n<body>\n  <div id="root"></div>\n  <script type="module" src="/src/main.tsx"></script>\n</body>\n</html>`,
+    'src/tokens.css': `${tokensCss}\nbody { margin: 0; font-family: var(--font-sans); background: var(--color-bg); color: var(--color-fg); }\n@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }\n`,
+    'src/App.tsx': `import React from 'react';
+import { Container, EditorialHero, Section, BentoGrid, BentoCard, Footer } from './aegis-ui';
+
+const ITEMS = ${itemsJson};
+
+export function App() {
+  return (
+    <Container>
+      <EditorialHero title=${JSON.stringify(spec.project)} tagline=${JSON.stringify(spec.tagline)} ctaLabel=${JSON.stringify(spec.ctaLabel)} />
+      <main id="main-content">
+        <Section label="Featured Items">
+          <BentoGrid>
+            {ITEMS.map((item, idx) => (
+              <BentoCard key={idx} title={item.title} description={item.description} tag={item.priceOrTag} />
+            ))}
+          </BentoGrid>
+        </Section>
+      </main>
+      <Footer project=${JSON.stringify(spec.project)} location=${JSON.stringify(spec.contactLocation)} />
+    </Container>
+  );
+}
+export default App;
+`,
+    'src/main.tsx': `import React from 'react';\nimport { createRoot } from 'react-dom/client';\nimport './tokens.css';\nimport App from './App';\ncreateRoot(document.getElementById('root')!).render(<App />);\n`,
+  };
 }
