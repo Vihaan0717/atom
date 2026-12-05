@@ -21,6 +21,11 @@ const BASE_TOKENS: Record<string, string> = {
   'radius.lg': '1.25rem',
   'glass.blur': '12px',
   'motion.fast': '180ms ease',
+  'motion.duration.fast': '180ms',
+  'motion.duration.normal': '320ms',
+  'motion.duration.slow': '520ms',
+  'motion.easing.standard': 'cubic-bezier(0.22, 1, 0.36, 1)',
+  'motion.stagger.default': '80ms',
   'container.max': '1120px',
 };
 

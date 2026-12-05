@@ -20,6 +20,7 @@ export interface CreativeSiteSpec {
   tagline: string;
   theme: 'dark-glass' | 'warm-editorial' | 'clean-light';
   layout: 'bento-grid' | 'stacked-cards';
+  motionPreset?: 'restrained' | 'editorial' | 'saas' | 'expressive';
   ctaLabel: string;
   items: CreativeCardItem[];
   contactLocation: string;
