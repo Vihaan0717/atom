@@ -155,7 +155,9 @@ describe('A2.1 Live Local Inference Acceptance (qwen3:1.7b)', () => {
       model: MODEL_ID,
       prompt: 'What is the user asking for in English (one short sentence)? Text: "నా దగ్గర మంచి బిర్యానీ రెస్టారెంట్ ఎక్కడ ఉంది?"',
       temperature: 0.1,
-    });
+      maxTokens: 128,
+      think: false,
+    } as any);
     console.log('[LIVE] Telugu comprehension:', teRes.content.slice(0, 120));
     expect(teRes.content.toLowerCase()).toMatch(/biryani|restaurant|food|where|find/);
 
@@ -164,7 +166,9 @@ describe('A2.1 Live Local Inference Acceptance (qwen3:1.7b)', () => {
       model: MODEL_ID,
       prompt: 'What is the user asking for in English (one short sentence)? Text: "आसपास कोई मेडिकल स्टोर या अस्पताल है क्या?"',
       temperature: 0.1,
-    });
+      maxTokens: 128,
+      think: false,
+    } as any);
     console.log('[LIVE] Hindi comprehension:', hiRes.content.slice(0, 120));
     expect(hiRes.content.toLowerCase()).toMatch(/medical|store|hospital|pharmacy|near/);
   }, 90000);
