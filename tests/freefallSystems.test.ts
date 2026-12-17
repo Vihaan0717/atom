@@ -9,6 +9,7 @@ import {
 import { ObservationChangeGate } from '../src/core/observationChangeGate';
 import { StreamCommandGuard } from '../src/core/streamCommandGuard';
 import { ExecutionKillSwitch } from '../src/core/executionKillSwitch';
+import { MockBrowserAutomationAdapter } from '../src/core/browserAutomation';
 
 describe('Freefall-inspired AEGIS core systems', () => {
   describe('FastDecider', () => {
@@ -125,6 +126,26 @@ describe('Freefall-inspired AEGIS core systems', () => {
       expect(ks.onEscape(1000)).toBe(false);
       expect(ks.onEscape(1600)).toBe(false);
       expect(ks.stopped).toBe(false);
+    });
+  });
+
+  describe('BrowserAutomation + KillSwitch + ObservationChangeGate integration', () => {
+    it('gates unchanged snapshots and aborts immediately when killSwitch triggers', async () => {
+      const ks = new ExecutionKillSwitch(1000);
+      const gate = new ObservationChangeGate(0.05, 60000);
+      const browser = new MockBrowserAutomationAdapter(undefined, ks, gate);
+
+      const session = await browser.open('http://127.0.0.1:8787');
+      const obs1 = await browser.snapshot(session.id);
+      expect(obs1.changeGate?.keep).toBe(true);
+      expect(obs1.changeGate?.reason).toBe('initial');
+
+      const obs2 = await browser.snapshot(session.id);
+      expect(obs2.changeGate?.keep).toBe(false);
+      expect(obs2.changeGate?.reason).toBe('unchanged');
+
+      ks.trigger('User pressed Esc twice');
+      await expect(browser.snapshot(session.id)).rejects.toThrow(/kill switch/i);
     });
   });
 });

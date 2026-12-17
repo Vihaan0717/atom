@@ -1,5 +1,7 @@
 import { redactSensitiveContent } from './aiAdapter';
 import { computeSha256Hex } from './jarvisSkillRouter';
+import { ObservationChangeGate, type ChangeGateResult } from './observationChangeGate';
+import { ExecutionKillSwitch } from './executionKillSwitch';
 
 export interface BrowserSession {
   id: string;
@@ -33,6 +35,7 @@ export interface BrowserObservation {
   horizontalOverflow: boolean;
   capturedAt: string;
   redacted: boolean;
+  changeGate?: ChangeGateResult;
 }
 
 export interface BrowserScreenshotResult {
@@ -115,7 +118,17 @@ export class MockBrowserAutomationAdapter implements BrowserAutomationPort {
   readonly mode = 'mock' as const;
   private sessions = new Map<string, BrowserSession>();
 
-  constructor(private readonly allowedOrigins: Set<string> = DEFAULT_ALLOWED_ORIGINS) {}
+  constructor(
+    private readonly allowedOrigins: Set<string> = DEFAULT_ALLOWED_ORIGINS,
+    private readonly killSwitch?: ExecutionKillSwitch,
+    private readonly changeGate?: ObservationChangeGate
+  ) {}
+
+  private assertNotKilled(): void {
+    if (this.killSwitch?.stopped) {
+      throw new Error(`Browser execution aborted by kill switch: ${this.killSwitch.reason ?? 'stopped'}`);
+    }
+  }
 
   async healthCheck(): Promise<BrowserProviderHealth> {
     return {
@@ -132,6 +145,7 @@ export class MockBrowserAutomationAdapter implements BrowserAutomationPort {
   }
 
   async open(targetUrl: string, viewport: ViewportProfile = 'desktop'): Promise<BrowserSession> {
+    this.assertNotKilled();
     const check = validateBrowserTargetUrl(targetUrl, this.allowedOrigins);
     if (!check.ok) {
       throw new Error(check.reason);
@@ -151,6 +165,7 @@ export class MockBrowserAutomationAdapter implements BrowserAutomationPort {
   }
 
   async performAction(sessionId: string, action: string): Promise<BrowserSession> {
+    this.assertNotKilled();
     const s = this.sessions.get(sessionId);
     if (!s || s.status === 'closed') throw new Error('Browser session not found or closed.');
     s.actionLogs.push(action);
@@ -159,10 +174,13 @@ export class MockBrowserAutomationAdapter implements BrowserAutomationPort {
   }
 
   async snapshot(sessionId: string): Promise<BrowserObservation> {
+    this.assertNotKilled();
     const s = this.sessions.get(sessionId);
     if (!s || s.status === 'closed') throw new Error('Browser session not found or closed.');
     s.snapshotId = `snap-${crypto.randomUUID()}`;
     const rawAria = `banner "Primary Nav" | main > heading "${s.pageTitle}" | actions: ${s.actionLogs.length}`;
+    const ariaSummary = redactSensitiveContent(rawAria).redacted;
+    const gateResult = this.changeGate?.checkText(ariaSummary, Date.now());
     return {
       sessionId: s.id,
       provider: 'mock',
@@ -170,16 +188,18 @@ export class MockBrowserAutomationAdapter implements BrowserAutomationPort {
       title: s.pageTitle,
       viewport: s.viewport ?? 'desktop',
       snapshotId: s.snapshotId,
-      ariaSummary: redactSensitiveContent(rawAria).redacted,
+      ariaSummary,
       consoleErrors: [...s.consoleErrors],
       networkErrors: [],
       horizontalOverflow: false,
       capturedAt: new Date().toISOString(),
       redacted: true,
+      ...(gateResult ? { changeGate: gateResult } : {}),
     };
   }
 
   async screenshot(sessionId: string, fullPage = false): Promise<BrowserScreenshotResult> {
+    this.assertNotKilled();
     const s = this.sessions.get(sessionId);
     if (!s || s.status === 'closed') throw new Error('Browser session not found or closed.');
     const syntheticPayload = `mock-png:${s.id}:${s.viewport ?? 'desktop'}:${fullPage}`;
