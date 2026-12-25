@@ -10,6 +10,7 @@
 import type { BrowserAutomationPort, BrowserSession } from './browserAutomation';
 import { ExecutionKillSwitch } from './executionKillSwitch';
 import { FastDecider, StandardQuestions } from './fastDecider';
+import { MemoryFirstRecall, type RecallResult } from './memoryFirstRecall';
 
 export type AllowlistedApp = 'chrome' | 'notepad' | 'calc' | 'explorer';
 
@@ -25,6 +26,8 @@ export interface LocalActionResult {
   action: LocalAction;
   plannerLatencyMs: number;
   executionDetail: string;
+  modelInvoked: boolean;
+  recall?: RecallResult;
   session?: BrowserSession;
 }
 
@@ -35,13 +38,16 @@ export interface AppLauncher {
 const ALLOWLISTED_APPS = new Set<AllowlistedApp>(['chrome', 'notepad', 'calc', 'explorer']);
 
 export class LocalActionRunner {
+  public modelInvocations = 0;
+
   constructor(
     private readonly browser: BrowserAutomationPort,
     private readonly appLauncher: AppLauncher,
     private readonly killSwitch = new ExecutionKillSwitch(),
     private readonly decider = new FastDecider(),
     private readonly ollamaUrl = 'http://127.0.0.1:11434/api/chat',
-    private readonly model = 'qwen3:1.7b'
+    private readonly model = 'qwen3:1.7b',
+    private readonly memoryRecall = new MemoryFirstRecall()
   ) {}
 
   async runInstruction(instruction: string): Promise<LocalActionResult> {
@@ -56,10 +62,24 @@ export class LocalActionRunner {
         action: { type: 'unknown', reason: `Blocked by FastDecider risk gate (${risk.choice}).` },
         plannerLatencyMs: risk.latencyMs,
         executionDetail: 'Blocked before planning due to high/critical risk.',
+        modelInvoked: false,
+      };
+    }
+
+    const recall = await this.memoryRecall.recall(instruction);
+    if (recall.hit && recall.answer !== undefined) {
+      return {
+        ok: true,
+        action: { type: 'unknown', reason: `Resolved via ${recall.source}` },
+        plannerLatencyMs: 0,
+        executionDetail: `[${recall.source}] ${recall.answer}`,
+        modelInvoked: false,
+        recall,
       };
     }
 
     const start = performance.now();
+    this.modelInvocations++;
     const action = await this.planWithLocalModel(instruction);
     const plannerLatencyMs = Math.round(performance.now() - start);
 
@@ -75,6 +95,7 @@ export class LocalActionRunner {
           action,
           plannerLatencyMs,
           executionDetail: `Opened ${session.targetUrl} in browser session ${session.id}`,
+          modelInvoked: true,
           session,
         };
       }
@@ -86,6 +107,7 @@ export class LocalActionRunner {
           action,
           plannerLatencyMs,
           executionDetail: `Searched "${action.query}" in browser session ${session.id}`,
+          modelInvoked: true,
           session,
         };
       }
@@ -96,10 +118,11 @@ export class LocalActionRunner {
             action: { type: 'unknown', reason: `App "${action.app}" is not allowlisted.` },
             plannerLatencyMs,
             executionDetail: 'Rejected non-allowlisted app.',
+            modelInvoked: true,
           };
         }
         const detail = await this.appLauncher.launch(action.app);
-        return { ok: true, action, plannerLatencyMs, executionDetail: detail };
+        return { ok: true, action, plannerLatencyMs, executionDetail: detail, modelInvoked: true };
       }
       case 'scroll': {
         return {
@@ -107,6 +130,7 @@ export class LocalActionRunner {
           action,
           plannerLatencyMs,
           executionDetail: `Scroll ${action.direction} (${action.amount ?? 500}px) planned.`,
+          modelInvoked: true,
         };
       }
       default:
@@ -115,6 +139,7 @@ export class LocalActionRunner {
           action,
           plannerLatencyMs,
           executionDetail: action.reason,
+          modelInvoked: true,
         };
     }
   }

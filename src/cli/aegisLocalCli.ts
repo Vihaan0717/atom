@@ -9,7 +9,9 @@ import {
 } from '../core/browserAutomation';
 import { ExecutionKillSwitch } from '../core/executionKillSwitch';
 import { LocalActionRunner, type AllowlistedApp, type AppLauncher } from '../core/localActionRunner';
+import { MemoryFirstRecall } from '../core/memoryFirstRecall';
 import { ObservationChangeGate } from '../core/observationChangeGate';
+import { LocalFileMemoryRepository } from '../node/localMemoryStore';
 
 class WindowsDesktopBrowserAdapter extends MockBrowserAutomationAdapter {
   override async open(targetUrl: string, viewport: ViewportProfile = 'desktop'): Promise<BrowserSession> {
@@ -70,7 +72,17 @@ async function main(): Promise<void> {
     killSwitch,
     changeGate
   );
-  const runner = new LocalActionRunner(browser, windowsAppLauncher, killSwitch);
+  const memoryRepo = new LocalFileMemoryRepository('.aegis-memory.json', 5000);
+  const memoryRecall = new MemoryFirstRecall(memoryRepo);
+  const runner = new LocalActionRunner(
+    browser,
+    windowsAppLauncher,
+    killSwitch,
+    undefined,
+    undefined,
+    undefined,
+    memoryRecall
+  );
   const rl = createInterface({ input, output });
   const experiences: Array<{ instruction: string; ok: boolean; action: string; lesson: string }> = [];
 

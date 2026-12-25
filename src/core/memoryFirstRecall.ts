@@ -1,17 +1,28 @@
 /**
- * MemoryFirstRecall — Tier-0 exact/normalized memory recall + safe deterministic
- * arithmetic/accounting evaluator (no eval()).
+ * MemoryFirstRecall — Durable, policy-governed memory-first recall + safe deterministic
+ * arithmetic evaluator (no eval()).
  *
- * Ensures Atom recalls verified answers in <1ms and computes deterministic math
- * with 0% LLM hallucination before ever invoking a language model.
+ * Ensures Atom recalls verified answers before invoking any LLM, keeps unverified
+ * records separate from trusted knowledge, and computes deterministic math safely.
  */
 
-export interface VerifiedMemoryEntry {
-  normalizedQuery: string;
+export type VerificationStatus = 'verified' | 'unverified' | 'superseded';
+
+export interface VerifiedMemoryRecord {
+  id: string;
+  originalQuery: string;
+  normalizedKey: string;
   answer: string;
   domain: string;
+  verificationStatus: VerificationStatus;
   confidence: number;
-  verifiedAt: string;
+  source: string;
+  evidenceRefs: string[];
+  createdAt: string;
+  updatedAt: string;
+  version: number;
+  contentHash: string;
+  supersededBy?: string;
 }
 
 export interface RecallResult {
@@ -19,6 +30,14 @@ export interface RecallResult {
   source: 'memory' | 'deterministic_math' | 'none';
   answer?: string;
   confidence: number;
+  recordId?: string;
+  retrievalMethod: 'exact_normalized' | 'deterministic_parser' | 'none';
+}
+
+export interface MemoryRecallRepository {
+  getByNormalizedKey(normalizedKey: string): Promise<VerifiedMemoryRecord | null> | VerifiedMemoryRecord | null;
+  upsert(record: VerifiedMemoryRecord): Promise<void> | void;
+  count(): Promise<number> | number;
 }
 
 export function normalizeQuery(query: string): string {
@@ -29,11 +48,23 @@ export function normalizeQuery(query: string): string {
     .trim();
 }
 
+export function computeSimpleHash(input: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+const MAX_ARITHMETIC_LENGTH = 512;
+
 /**
  * Safe recursive-descent arithmetic evaluator (+, -, *, /, %, parentheses).
- * Returns null if the input is not a valid arithmetic expression or divides by zero.
+ * Returns null if the input is not a valid arithmetic expression, exceeds bounds, or divides by zero.
  */
 export function evaluateSafeArithmetic(expr: string): number | null {
+  if (expr.length > MAX_ARITHMETIC_LENGTH) return null;
   const cleaned = expr.replace(/^(calculate|compute|what is|eval)\s+/i, '').trim();
   if (!cleaned || !/^[0-9+\-*/%().\s]+$/.test(cleaned)) {
     return null;
@@ -122,39 +153,96 @@ export function evaluateSafeArithmetic(expr: string): number | null {
   return Object.is(result, -0) ? 0 : result;
 }
 
-export class MemoryFirstRecall {
-  private readonly store = new Map<string, VerifiedMemoryEntry>();
+export class InMemoryRecallRepository implements MemoryRecallRepository {
+  private readonly records = new Map<string, VerifiedMemoryRecord>();
 
-  remember(query: string, answer: string, domain = 'general', confidence = 1.0): void {
-    const normalizedQuery = normalizeQuery(query);
-    if (!normalizedQuery) return;
-    this.store.set(normalizedQuery, {
-      normalizedQuery,
-      answer,
-      domain,
-      confidence: Math.max(0, Math.min(1, confidence)),
-      verifiedAt: new Date().toISOString(),
-    });
+  getByNormalizedKey(normalizedKey: string): VerifiedMemoryRecord | null {
+    return this.records.get(normalizedKey) ?? null;
   }
 
-  recall(query: string, minConfidence = 0.8): RecallResult {
+  upsert(record: VerifiedMemoryRecord): void {
+    this.records.set(record.normalizedKey, record);
+  }
+
+  count(): number {
+    return this.records.size;
+  }
+}
+
+export class MemoryFirstRecall {
+  constructor(private readonly repo: MemoryRecallRepository = new InMemoryRecallRepository()) {}
+
+  async storeVerified(params: {
+    query: string;
+    answer: string;
+    domain?: string;
+    confidence?: number;
+    source?: string;
+    evidenceRefs?: string[];
+    verificationStatus?: VerificationStatus;
+  }): Promise<VerifiedMemoryRecord | null> {
+    const normalizedKey = normalizeQuery(params.query);
+    if (!normalizedKey) return null;
+
+    const existing = await this.repo.getByNormalizedKey(normalizedKey);
+    const now = new Date().toISOString();
+    const record: VerifiedMemoryRecord = {
+      id: existing?.id ?? `mem-${computeSimpleHash(normalizedKey)}`,
+      originalQuery: params.query,
+      normalizedKey,
+      answer: params.answer,
+      domain: params.domain ?? 'general',
+      verificationStatus: params.verificationStatus ?? 'verified',
+      confidence: Math.max(0, Math.min(1, params.confidence ?? 1.0)),
+      source: params.source ?? 'owner_verified',
+      evidenceRefs: params.evidenceRefs ?? [],
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      version: (existing?.version ?? 0) + 1,
+      contentHash: computeSimpleHash(`${normalizedKey}:${params.answer}`),
+    };
+    await this.repo.upsert(record);
+    return record;
+  }
+
+  async recall(query: string, minConfidence = 0.8): Promise<RecallResult> {
     const normalized = normalizeQuery(query);
-    const entry = this.store.get(normalized);
-    if (entry && entry.confidence >= minConfidence) {
-      return { hit: true, source: 'memory', answer: entry.answer, confidence: entry.confidence };
+    if (normalized) {
+      const entry = await this.repo.getByNormalizedKey(normalized);
+      if (
+        entry &&
+        entry.verificationStatus === 'verified' &&
+        entry.confidence >= minConfidence
+      ) {
+        return {
+          hit: true,
+          source: 'memory',
+          answer: entry.answer,
+          confidence: entry.confidence,
+          recordId: entry.id,
+          retrievalMethod: 'exact_normalized',
+        };
+      }
     }
 
     const mathResult = evaluateSafeArithmetic(query);
     if (mathResult !== null) {
-      const formatted = Number.isInteger(mathResult) ? String(mathResult) : String(Number(mathResult.toFixed(6)));
-      this.remember(query, formatted, 'science_stem', 1.0);
-      return { hit: true, source: 'deterministic_math', answer: formatted, confidence: 1.0 };
+      const formatted = Number.isInteger(mathResult)
+        ? String(mathResult)
+        : String(Number(mathResult.toFixed(6)));
+      return {
+        hit: true,
+        source: 'deterministic_math',
+        answer: formatted,
+        confidence: 1.0,
+        retrievalMethod: 'deterministic_parser',
+      };
     }
 
-    return { hit: false, source: 'none', confidence: 0 };
+    return { hit: false, source: 'none', confidence: 0, retrievalMethod: 'none' };
   }
 
-  get size(): number {
-    return this.store.size;
+  async size(): Promise<number> {
+    return await this.repo.count();
   }
 }
