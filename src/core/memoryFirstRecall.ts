@@ -52,6 +52,7 @@ export interface RecallResult {
 export interface MemoryRecallRepository {
   getByNormalizedKey(normalizedKey: string): Promise<VerifiedMemoryRecord | null> | VerifiedMemoryRecord | null;
   upsert(record: VerifiedMemoryRecord): Promise<void> | void;
+  upsertIfVersionMatches?(record: VerifiedMemoryRecord, expectedVersion: number): Promise<boolean> | boolean;
   count(): Promise<number> | number;
 }
 
@@ -364,10 +365,8 @@ export class MemoryFirstRecall {
     if (!normalizedKey) return null;
     const existing = await this.#repo.getByNormalizedKey(normalizedKey);
     if (!existing || existing.verificationStatus === 'superseded') return null;
-    if (existing.recordMac) {
-      const expectedMac = await this.#authority.computeMac(existing);
-      if (existing.recordMac !== expectedMac) return null;
-    }
+    if (typeof existing.recordMac !== 'string' || !existing.recordMac) return null;
+    if (existing.recordMac !== (await this.#authority.computeMac(existing))) return null;
     const valid = await this.#authority.verifyToken(
       token,
       existing.id,
@@ -392,7 +391,12 @@ export class MemoryFirstRecall {
       ],
     };
     updated.recordMac = await this.#authority.computeMac(updated);
-    await this.#repo.upsert(updated);
+    if (this.#repo.upsertIfVersionMatches) {
+      const ok = await this.#repo.upsertIfVersionMatches(updated, existing.version);
+      if (!ok) return null;
+    } else {
+      await this.#repo.upsert(updated);
+    }
     return updated;
   }
 
@@ -405,10 +409,8 @@ export class MemoryFirstRecall {
     if (!normalizedKey) return null;
     const existing = await this.#repo.getByNormalizedKey(normalizedKey);
     if (!existing) return null;
-    if (existing.recordMac) {
-      const expectedMac = await this.#authority.computeMac(existing);
-      if (existing.recordMac !== expectedMac) return null;
-    }
+    if (typeof existing.recordMac !== 'string' || !existing.recordMac) return null;
+    if (existing.recordMac !== (await this.#authority.computeMac(existing))) return null;
     const valid = await this.#authority.verifyToken(
       token,
       existing.id,
@@ -431,7 +433,12 @@ export class MemoryFirstRecall {
       ],
     };
     updated.recordMac = await this.#authority.computeMac(updated);
-    await this.#repo.upsert(updated);
+    if (this.#repo.upsertIfVersionMatches) {
+      const ok = await this.#repo.upsertIfVersionMatches(updated, existing.version);
+      if (!ok) return null;
+    } else {
+      await this.#repo.upsert(updated);
+    }
     return updated;
   }
 
@@ -507,11 +514,12 @@ export class MemoryFirstRecall {
         entry.verificationStatus === 'verified' &&
         entry.confidence >= minConfidence
       ) {
-        if (entry.recordMac) {
-          const expectedMac = await this.#authority.computeMac(entry);
-          if (entry.recordMac !== expectedMac) {
-            return { hit: false, source: 'none', confidence: 0, retrievalMethod: 'none' };
-          }
+        if (typeof entry.recordMac !== 'string' || !entry.recordMac) {
+          return { hit: false, source: 'none', confidence: 0, retrievalMethod: 'none' };
+        }
+        const expectedMac = await this.#authority.computeMac(entry);
+        if (entry.recordMac !== expectedMac) {
+          return { hit: false, source: 'none', confidence: 0, retrievalMethod: 'none' };
         }
         return {
           hit: true,

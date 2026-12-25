@@ -273,6 +273,32 @@ describe('Milestone 01.7.4 — TrustedOwnerApprovalGateway', () => {
                 history_json: bound[15],
                 record_mac: bound[16],
               });
+            } else if (sql.includes('UPDATE verified_memory_records')) {
+              const key = String(bound[15]);
+              const expectedVer = Number(bound[16]);
+              const existing = rows.get(key);
+              if (existing && existing.version === expectedVer) {
+                rows.set(key, {
+                  ...existing,
+                  id: bound[0],
+                  original_query: bound[1],
+                  answer: bound[2],
+                  domain: bound[3],
+                  verification_status: bound[4],
+                  confidence: bound[5],
+                  source: bound[6],
+                  evidence_refs_json: bound[7],
+                  approved_by: bound[8],
+                  updated_at: bound[9],
+                  version: bound[10],
+                  content_hash: bound[11],
+                  superseded_by: bound[12],
+                  history_json: bound[13],
+                  record_mac: bound[14],
+                });
+                return { success: true, meta: { changes: 1 } };
+              }
+              return { success: true, meta: { changes: 0 } };
             }
             return { success: true };
           },
@@ -367,5 +393,176 @@ describe('Milestone 01.7.4 — TrustedOwnerApprovalGateway', () => {
       { DB: mockD1, AEGIS_ENV: 'local-dev', AUTH_MODE: 'local' }
     );
     expect([401, 403, 503]).toContain(missingSecretRes.status);
+  });
+
+  it('exercises full handleRequest() lifecycle over real node:sqlite D1 with optimistic concurrency and mandatory MAC', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const { readFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { handleRequest } = await import('../src/worker/index');
+
+    const sqlite = new DatabaseSync(':memory:');
+    const migrationSql = readFileSync(
+      join(process.cwd(), 'migrations/0013_verified_memory_recall.sql'),
+      'utf8'
+    );
+    sqlite.exec(migrationSql);
+
+    const realSqliteD1 = {
+      prepare(sql: string) {
+        let bound: unknown[] = [];
+        return {
+          bind(...args: unknown[]) {
+            bound = args;
+            return this;
+          },
+          async first() {
+            const stmt = sqlite.prepare(sql);
+            const row = stmt.get(...(bound as import('node:sqlite').SQLInputValue[]));
+            return (row as Record<string, unknown>) ?? null;
+          },
+          async run() {
+            const stmt = sqlite.prepare(sql);
+            const info = stmt.run(...(bound as import('node:sqlite').SQLInputValue[]));
+            return { success: true, meta: { changes: Number(info.changes) } };
+          },
+        };
+      },
+    } as unknown as import('@cloudflare/workers-types').D1Database;
+
+    const { publicKey, privateKey } = await crypto.subtle.generateKey(
+      {
+        name: 'RSASSA-PKCS1-v1_5',
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: 'SHA-256',
+      },
+      true,
+      ['sign', 'verify']
+    );
+    const jwk = (await crypto.subtle.exportKey('jwk', publicKey)) as JsonWebKey & { kid?: string };
+    jwk.kid = 'sqlite-kid-1';
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ keys: [jwk] }), { status: 200 }))
+    );
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const jwt = await signTestJwt(privateKey, 'sqlite-kid-1', {
+      iss: 'https://sqlite-team.cloudflareaccess.com',
+      aud: ['atom-aud'],
+      email: 'owner@example.com',
+      exp: nowSec + 300,
+    });
+
+    const workerEnv = {
+      DB: realSqliteD1,
+      AEGIS_ENV: 'production',
+      AUTH_MODE: 'production',
+      CF_ACCESS_AUD: 'atom-aud',
+      CF_ACCESS_OWNER_EMAIL: 'owner@example.com',
+      CF_ACCESS_TEAM_DOMAIN: 'https://sqlite-team.cloudflareaccess.com',
+      MEMORY_APPROVAL_SECRET: 'sqlite-prod-secret-123456',
+    };
+
+    // 1. Create candidate
+    const candRes = await handleRequest(
+      new Request('https://atom.example.com/api/memory/recall/candidate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cf-Access-Jwt-Assertion': jwt },
+        body: JSON.stringify({ query: 'SQLite D1 fact', answer: 'real sqlite', confidence: 0.99 }),
+      }),
+      workerEnv
+    );
+    expect(candRes.status, await candRes.clone().text()).toBe(201);
+    const candBody = (await candRes.json()) as { record: { id: string; version: number; contentHash: string } };
+
+    // 2. Unverified candidate is not recalled
+    const recall1 = await handleRequest(
+      new Request('https://atom.example.com/api/memory/recall?q=SQLite%20D1%20fact', {
+        headers: { 'Cf-Access-Jwt-Assertion': jwt },
+      }),
+      workerEnv
+    );
+    expect(((await recall1.json()) as { hit: boolean }).hit).toBe(false);
+
+    // 3. Approve candidate
+    const appRes = await handleRequest(
+      new Request('https://atom.example.com/api/memory/recall/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cf-Access-Jwt-Assertion': jwt },
+        body: JSON.stringify({
+          query: 'SQLite D1 fact',
+          recordId: candBody.record.id,
+          version: candBody.record.version,
+          contentHash: candBody.record.contentHash,
+        }),
+      }),
+      workerEnv
+    );
+    expect(appRes.status).toBe(200);
+    const appBody = (await appRes.json()) as { record: { id: string; version: number; contentHash: string } };
+
+    // 4. Recall approved record
+    const recall2 = await handleRequest(
+      new Request('https://atom.example.com/api/memory/recall?q=SQLite%20D1%20fact', {
+        headers: { 'Cf-Access-Jwt-Assertion': jwt },
+      }),
+      workerEnv
+    );
+    expect(((await recall2.json()) as { hit: boolean; answer: string }).answer).toBe('real sqlite');
+
+    // 5. Stale version approval fails
+    const staleRes = await handleRequest(
+      new Request('https://atom.example.com/api/memory/recall/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cf-Access-Jwt-Assertion': jwt },
+        body: JSON.stringify({
+          query: 'SQLite D1 fact',
+          recordId: candBody.record.id,
+          version: candBody.record.version,
+          contentHash: candBody.record.contentHash,
+        }),
+      }),
+      workerEnv
+    );
+    expect(staleRes.status).toBe(403);
+
+    // 6. Supersede record
+    const supRes = await handleRequest(
+      new Request('https://atom.example.com/api/memory/recall/supersede', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Cf-Access-Jwt-Assertion': jwt },
+        body: JSON.stringify({
+          query: 'SQLite D1 fact',
+          recordId: appBody.record.id,
+          version: appBody.record.version,
+          contentHash: appBody.record.contentHash,
+          supersededBy: 'owner@example.com',
+        }),
+      }),
+      workerEnv
+    );
+    expect(supRes.status).toBe(200);
+
+    // 7. Superseded record is not recalled
+    const recall3 = await handleRequest(
+      new Request('https://atom.example.com/api/memory/recall?q=SQLite%20D1%20fact', {
+        headers: { 'Cf-Access-Jwt-Assertion': jwt },
+      }),
+      workerEnv
+    );
+    expect(((await recall3.json()) as { hit: boolean }).hit).toBe(false);
+
+    // 8. Missing record_mac in SQLite fails closed
+    sqlite.exec(`UPDATE verified_memory_records SET verification_status = 'verified', record_mac = NULL`);
+    const recall4 = await handleRequest(
+      new Request('https://atom.example.com/api/memory/recall?q=SQLite%20D1%20fact', {
+        headers: { 'Cf-Access-Jwt-Assertion': jwt },
+      }),
+      workerEnv
+    );
+    expect(((await recall4.json()) as { hit: boolean }).hit).toBe(false);
   });
 });

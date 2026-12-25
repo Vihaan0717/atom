@@ -117,6 +117,50 @@ export class D1MemoryRecallRepository implements MemoryRecallRepository {
       .run();
   }
 
+  async upsertIfVersionMatches(record: VerifiedMemoryRecord, expectedVersion: number): Promise<boolean> {
+    const res = await this.db
+      .prepare(
+        `UPDATE verified_memory_records SET
+           id = ?1,
+           original_query = ?2,
+           answer = ?3,
+           domain = ?4,
+           verification_status = ?5,
+           confidence = ?6,
+           source = ?7,
+           evidence_refs_json = ?8,
+           approved_by = ?9,
+           updated_at = ?10,
+           version = ?11,
+           content_hash = ?12,
+           superseded_by = ?13,
+           history_json = ?14,
+           record_mac = ?15
+         WHERE normalized_key = ?16 AND version = ?17`
+      )
+      .bind(
+        record.id,
+        record.originalQuery,
+        record.answer,
+        record.domain,
+        record.verificationStatus,
+        record.confidence,
+        record.source,
+        JSON.stringify(record.evidenceRefs ?? []),
+        record.approvedBy ?? null,
+        record.updatedAt,
+        record.version,
+        record.contentHash,
+        record.supersededBy ?? null,
+        JSON.stringify(record.history ?? []),
+        record.recordMac ?? null,
+        record.normalizedKey,
+        expectedVersion
+      )
+      .run();
+    return Number((res.meta as { changes?: number } | undefined)?.changes ?? 0) === 1;
+  }
+
   async count(): Promise<number> {
     const row = await this.db
       .prepare(`SELECT COUNT(*) AS cnt FROM verified_memory_records`)
