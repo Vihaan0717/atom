@@ -117,6 +117,39 @@ export class D1MemoryRecallRepository implements MemoryRecallRepository {
       .run();
   }
 
+  async insertIfAbsent(record: VerifiedMemoryRecord): Promise<boolean> {
+    const res = await this.db
+      .prepare(
+        `INSERT INTO verified_memory_records (
+           normalized_key, id, original_query, answer, domain, verification_status,
+           confidence, source, evidence_refs_json, approved_by, created_at, updated_at,
+           version, content_hash, superseded_by, history_json, record_mac
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         ON CONFLICT(normalized_key) DO NOTHING`
+      )
+      .bind(
+        record.normalizedKey,
+        record.id,
+        record.originalQuery,
+        record.answer,
+        record.domain,
+        record.verificationStatus,
+        record.confidence,
+        record.source,
+        JSON.stringify(record.evidenceRefs ?? []),
+        record.approvedBy ?? null,
+        record.createdAt,
+        record.updatedAt,
+        record.version,
+        record.contentHash,
+        record.supersededBy ?? null,
+        JSON.stringify(record.history ?? []),
+        record.recordMac ?? null
+      )
+      .run();
+    return Number((res.meta as { changes?: number } | undefined)?.changes ?? 0) === 1;
+  }
+
   async upsertIfVersionMatches(record: VerifiedMemoryRecord, expectedVersion: number): Promise<boolean> {
     const res = await this.db
       .prepare(

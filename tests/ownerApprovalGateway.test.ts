@@ -273,6 +273,7 @@ describe('Milestone 01.7.4 — TrustedOwnerApprovalGateway', () => {
                 history_json: bound[15],
                 record_mac: bound[16],
               });
+              return { success: true, meta: { changes: 1 } };
             } else if (sql.includes('UPDATE verified_memory_records')) {
               const key = String(bound[15]);
               const expectedVer = Number(bound[16]);

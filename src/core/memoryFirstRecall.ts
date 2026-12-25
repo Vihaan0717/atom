@@ -52,7 +52,8 @@ export interface RecallResult {
 export interface MemoryRecallRepository {
   getByNormalizedKey(normalizedKey: string): Promise<VerifiedMemoryRecord | null> | VerifiedMemoryRecord | null;
   upsert(record: VerifiedMemoryRecord): Promise<void> | void;
-  upsertIfVersionMatches?(record: VerifiedMemoryRecord, expectedVersion: number): Promise<boolean> | boolean;
+  insertIfAbsent(record: VerifiedMemoryRecord): Promise<boolean> | boolean;
+  upsertIfVersionMatches(record: VerifiedMemoryRecord, expectedVersion: number): Promise<boolean> | boolean;
   count(): Promise<number> | number;
 }
 
@@ -178,6 +179,19 @@ export class InMemoryRecallRepository implements MemoryRecallRepository {
 
   upsert(record: VerifiedMemoryRecord): void {
     this.records.set(record.normalizedKey, record);
+  }
+
+  insertIfAbsent(record: VerifiedMemoryRecord): boolean {
+    if (this.records.has(record.normalizedKey)) return false;
+    this.records.set(record.normalizedKey, record);
+    return true;
+  }
+
+  upsertIfVersionMatches(record: VerifiedMemoryRecord, expectedVersion: number): boolean {
+    const existing = this.records.get(record.normalizedKey);
+    if (!existing || existing.version !== expectedVersion) return false;
+    this.records.set(record.normalizedKey, record);
+    return true;
   }
 
   count(): number {
@@ -326,6 +340,10 @@ export class MemoryFirstRecall {
     if (!normalizedKey) return null;
 
     const existing = await this.#repo.getByNormalizedKey(normalizedKey);
+    if (existing) {
+      if (typeof existing.recordMac !== 'string' || !existing.recordMac) return null;
+      if (existing.recordMac !== (await this.#authority.computeMac(existing))) return null;
+    }
     const now = new Date().toISOString();
     const version = (existing?.version ?? 0) + 1;
     const history: VerificationHistoryEvent[] = [
@@ -349,8 +367,10 @@ export class MemoryFirstRecall {
       history,
     };
     record.recordMac = await this.#authority.computeMac(record);
-    await this.#repo.upsert(record);
-    return record;
+    const saved = existing
+      ? await this.#repo.upsertIfVersionMatches(record, existing.version)
+      : await this.#repo.insertIfAbsent(record);
+    return saved ? record : null;
   }
 
   /**
