@@ -170,5 +170,67 @@ describe('Milestone 01.7.4 — TrustedOwnerApprovalGateway', () => {
     );
     expect(supRes.ok).toBe(true);
     expect((await memory.recall('What is the speed of light?')).hit).toBe(false);
+
+    // Tampered signature is rejected
+    const parts = validJwt.split('.');
+    const tamperedJwt = `${parts[0]}.${parts[1]}.${parts[2].slice(0, -2)}AA`;
+    const tamperedRes = await gateway.approveFromRequest(
+      new Request('https://atom.example.com/api/memory/approve', {
+        method: 'POST',
+        headers: { 'Cf-Access-Jwt-Assertion': tamperedJwt },
+      }),
+      env,
+      {
+        query: 'What is the speed of light?',
+        recordId: candidate!.id,
+        version: candidate!.version,
+        contentHash: candidate!.contentHash,
+      }
+    );
+    expect(tamperedRes.ok).toBe(false);
+
+    // Wrong audience is rejected
+    const wrongAudJwt = await signTestJwt(privateKey, 'test-kid-1', {
+      iss: 'https://atom-team.cloudflareaccess.com',
+      aud: ['wrong-aud'],
+      email: 'owner@example.com',
+      exp: nowSec + 300,
+    });
+    const wrongAudRes = await gateway.approveFromRequest(
+      new Request('https://atom.example.com/api/memory/approve', {
+        method: 'POST',
+        headers: { 'Cf-Access-Jwt-Assertion': wrongAudJwt },
+      }),
+      env,
+      {
+        query: 'What is the speed of light?',
+        recordId: candidate!.id,
+        version: candidate!.version,
+        contentHash: candidate!.contentHash,
+      }
+    );
+    expect(wrongAudRes.ok).toBe(false);
+
+    // Wrong issuer is rejected
+    const wrongIssJwt = await signTestJwt(privateKey, 'test-kid-1', {
+      iss: 'https://evil-team.cloudflareaccess.com',
+      aud: ['atom-aud'],
+      email: 'owner@example.com',
+      exp: nowSec + 300,
+    });
+    const wrongIssRes = await gateway.approveFromRequest(
+      new Request('https://atom.example.com/api/memory/approve', {
+        method: 'POST',
+        headers: { 'Cf-Access-Jwt-Assertion': wrongIssJwt },
+      }),
+      env,
+      {
+        query: 'What is the speed of light?',
+        recordId: candidate!.id,
+        version: candidate!.version,
+        contentHash: candidate!.contentHash,
+      }
+    );
+    expect(wrongIssRes.ok).toBe(false);
   });
 });

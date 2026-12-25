@@ -1,4 +1,6 @@
 import { AgentCommunicationBus } from '../core/agentBus';
+import { InMemoryRecallRepository, MemoryApprovalAuthority, MemoryFirstRecall } from '../core/memoryFirstRecall';
+import { TrustedOwnerApprovalGateway } from '../core/ownerApprovalGateway';
 import { AgentCollaborationService } from '../core/agentCollaborationService';
 import { AgentIdentityRegistry } from '../core/agentIdentityRegistry';
 import { getAllAgents } from '../core/agentRegistry';
@@ -1299,6 +1301,64 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
       createdAt: new Date().toISOString(),
     });
     return json({ mode: 'lexical_only', ...ctx });
+  }
+
+  const workerMemoryAuthority = new MemoryApprovalAuthority(
+    (env as unknown as Record<string, string | undefined>).MEMORY_APPROVAL_SECRET
+  );
+  const workerMemoryRecall = new MemoryFirstRecall(new InMemoryRecallRepository(), workerMemoryAuthority);
+  const workerApprovalGateway = new TrustedOwnerApprovalGateway(workerMemoryAuthority, workerMemoryRecall);
+
+  if (path === '/api/memory/recall/approve' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      query?: string;
+      recordId?: string;
+      version?: number;
+      contentHash?: string;
+      evidenceRefs?: string[];
+    };
+    if (!body.query || !body.recordId || typeof body.version !== 'number' || !body.contentHash) {
+      return json({ error: 'query, recordId, version, and contentHash are required.' }, 400);
+    }
+    const authConfig = {
+      accessAud: env.CF_ACCESS_AUD,
+      ownerEmail: env.CF_ACCESS_OWNER_EMAIL,
+      teamDomain: env.CF_ACCESS_TEAM_DOMAIN,
+    };
+    const result = await workerApprovalGateway.approveFromRequest(request, authConfig, {
+      query: body.query,
+      recordId: body.recordId,
+      version: body.version,
+      contentHash: body.contentHash,
+      evidenceRefs: body.evidenceRefs,
+    });
+    return json(result, result.ok ? 200 : 403);
+  }
+
+  if (path === '/api/memory/recall/supersede' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      query?: string;
+      recordId?: string;
+      version?: number;
+      contentHash?: string;
+      supersededBy?: string;
+    };
+    if (!body.query || !body.recordId || typeof body.version !== 'number' || !body.contentHash || !body.supersededBy) {
+      return json({ error: 'query, recordId, version, contentHash, and supersededBy are required.' }, 400);
+    }
+    const authConfig = {
+      accessAud: env.CF_ACCESS_AUD,
+      ownerEmail: env.CF_ACCESS_OWNER_EMAIL,
+      teamDomain: env.CF_ACCESS_TEAM_DOMAIN,
+    };
+    const result = await workerApprovalGateway.supersedeFromRequest(request, authConfig, {
+      query: body.query,
+      recordId: body.recordId,
+      version: body.version,
+      contentHash: body.contentHash,
+      supersededBy: body.supersededBy,
+    });
+    return json(result, result.ok ? 200 : 403);
   }
 
   if (path === '/api/memory' && request.method === 'POST') {
