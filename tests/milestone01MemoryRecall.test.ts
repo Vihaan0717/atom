@@ -624,12 +624,40 @@ import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
         expect(existsSync(journalPath)).toBe(true);
         unlinkSync(journalPath);
 
-        // 2. Verify migrated DB recalls cleanly after fresh restart
-        const repo2 = new LocalFileMemoryRepository(dbPath, 50, key2);
-        const mem2 = new MemoryFirstRecall(repo2, new MemoryApprovalAuthority(key2));
-        expect((await mem2.recall('crash test')).answer).toBe('intact');
-        expect(readFileSync(dbPath, 'utf8')).toBe(migratedDb);
-        expect(readFileSync(backupPath!, 'utf8')).toBe(originalDb);
+        // 2. Runtime-private #secret and #authority are not exposed to JS reflection
+        expect(Object.keys(auth1)).toEqual([]);
+        expect(Object.keys(mem1)).toEqual([]);
+        expect((mem1 as unknown as Record<string, unknown>).authority).toBeUndefined();
+
+        // 3. Real interruption at key_activated with corrupted keyPath restores newKey
+        const { spawnSync: sp } = await import('node:child_process');
+        const protectKey = (k: string) =>
+          sp('powershell', ['-NoProfile', '-NonInteractive', '-Command', `$s=ConvertTo-SecureString -String '${k}' -AsPlainText -Force; ConvertFrom-SecureString -SecureString $s`], { encoding: 'utf8' }).stdout.trim();
+        const jKeyActivated = {
+          stage: 'key_activated',
+          backupPath: backupPath!,
+          protectedOldKey: protectKey(key1),
+          protectedNewKey: protectKey(key2),
+          startedAt: new Date().toISOString(),
+        };
+        writeFileSync(journalPath, JSON.stringify(jKeyActivated), 'utf8');
+        writeFileSync(keyPath, 'corrupted-key-during-crash', 'utf8');
+        const recoveredKey2 = new LocalKeyProvider(keyPath).getOrCreateKeyForDatabase(dbPath);
+        expect(recoveredKey2).toBe(key2);
+        expect(existsSync(journalPath)).toBe(false);
+
+        // 4. Real interruption at db_migrated activates newKey
+        writeFileSync(journalPath, JSON.stringify({ ...jKeyActivated, stage: 'db_migrated' }), 'utf8');
+        unlinkSync(keyPath);
+        expect(new LocalKeyProvider(keyPath).getOrCreateKeyForDatabase(dbPath)).toBe(key2);
+        expect(existsSync(journalPath)).toBe(false);
+
+        // 5. Real interruption at backup_created rolls back DB to originalDb and keyPath to key1
+        writeFileSync(journalPath, JSON.stringify({ ...jKeyActivated, stage: 'backup_created' }), 'utf8');
+        expect(new LocalKeyProvider(keyPath).getOrCreateKeyForDatabase(dbPath)).toBe(key1);
+        expect(readFileSync(dbPath, 'utf8')).toBe(originalDb);
+        expect(new LocalKeyProvider(keyPath).loadExistingKey()).toBe(key1);
+        expect(existsSync(journalPath)).toBe(false);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

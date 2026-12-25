@@ -108,6 +108,15 @@ export class LocalKeyProvider {
     }
   }
 
+  private matchesExistingKey(expectedKey: string): boolean {
+    if (!existsSync(this.keyPath)) return false;
+    try {
+      return this.loadExistingKey() === expectedKey;
+    } catch {
+      return false;
+    }
+  }
+
   private recoverIncompleteRotation(memoryFilePath: string): string | null {
     const journalPath = `${memoryFilePath}.rotation-journal.json`;
     if (!existsSync(journalPath)) return null;
@@ -133,6 +142,9 @@ export class LocalKeyProvider {
       const tmpDb = `${memoryFilePath}.tmp.${process.pid}`;
       writeFileSync(tmpDb, bak, 'utf8');
       renameSync(tmpDb, memoryFilePath);
+      if (!this.matchesExistingKey(oldKey)) {
+        this.writeProtectedKey(oldKey);
+      }
       unlinkSync(journalPath);
       return oldKey;
     }
@@ -149,7 +161,7 @@ export class LocalKeyProvider {
     if (journal.stage === 'key_activated') {
       const newKey = dpapiUnprotect(journal.protectedNewKey);
       this.verifyDbRecordsWithKey(memoryFilePath, newKey);
-      if (!existsSync(this.keyPath) || this.loadExistingKey() !== newKey) {
+      if (!this.matchesExistingKey(newKey)) {
         this.writeProtectedKey(newKey);
       }
       unlinkSync(journalPath);

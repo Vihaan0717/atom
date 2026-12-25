@@ -252,14 +252,14 @@ export async function computeRecordMac(
  * Does NOT expose its raw signing key.
  */
 export class MemoryApprovalAuthority {
-  private readonly secret: string;
+  readonly #secret: string;
 
   constructor(secret = `aegis-owner-${crypto.randomUUID()}`) {
-    this.secret = secret;
+    this.#secret = secret;
   }
 
   async computeMac(record: Omit<VerifiedMemoryRecord, 'recordMac'>): Promise<string> {
-    return computeRecordMac(this.secret, record);
+    return computeRecordMac(this.#secret, record);
   }
 
   async issueScopedToken(
@@ -273,7 +273,7 @@ export class MemoryApprovalAuthority {
     }
     const clean = principal.id.trim();
     const payload = `${clean}|${recordId}|${version}|${contentHash}`;
-    const signature = await hmacSha256Hex(this.secret, payload);
+    const signature = await hmacSha256Hex(this.#secret, payload);
     return { approver: clean, recordId, version, contentHash, signature };
   }
 
@@ -292,16 +292,22 @@ export class MemoryApprovalAuthority {
       return false;
     }
     const payload = `${token.approver.trim()}|${expectedRecordId}|${expectedVersion}|${expectedContentHash}`;
-    const expectedSig = await hmacSha256Hex(this.secret, payload);
+    const expectedSig = await hmacSha256Hex(this.#secret, payload);
     return token.signature === expectedSig;
   }
 }
 
 export class MemoryFirstRecall {
+  readonly #repo: MemoryRecallRepository;
+  readonly #authority: MemoryApprovalAuthority;
+
   constructor(
-    private readonly repo: MemoryRecallRepository = new InMemoryRecallRepository(),
-    private readonly authority: MemoryApprovalAuthority = new MemoryApprovalAuthority()
-  ) {}
+    repo: MemoryRecallRepository = new InMemoryRecallRepository(),
+    authority: MemoryApprovalAuthority = new MemoryApprovalAuthority()
+  ) {
+    this.#repo = repo;
+    this.#authority = authority;
+  }
 
   /**
    * Store a newly discovered or model-generated candidate memory.
@@ -318,7 +324,7 @@ export class MemoryFirstRecall {
     const normalizedKey = normalizeQuery(params.query);
     if (!normalizedKey) return null;
 
-    const existing = await this.repo.getByNormalizedKey(normalizedKey);
+    const existing = await this.#repo.getByNormalizedKey(normalizedKey);
     const now = new Date().toISOString();
     const version = (existing?.version ?? 0) + 1;
     const history: VerificationHistoryEvent[] = [
@@ -341,8 +347,8 @@ export class MemoryFirstRecall {
       contentHash: computeSimpleHash(`${normalizedKey}:${params.answer}`),
       history,
     };
-    record.recordMac = await this.authority.computeMac(record);
-    await this.repo.upsert(record);
+    record.recordMac = await this.#authority.computeMac(record);
+    await this.#repo.upsert(record);
     return record;
   }
 
@@ -356,9 +362,9 @@ export class MemoryFirstRecall {
   ): Promise<VerifiedMemoryRecord | null> {
     const normalizedKey = normalizeQuery(query);
     if (!normalizedKey) return null;
-    const existing = await this.repo.getByNormalizedKey(normalizedKey);
+    const existing = await this.#repo.getByNormalizedKey(normalizedKey);
     if (!existing || existing.verificationStatus === 'superseded') return null;
-    const valid = await this.authority.verifyToken(
+    const valid = await this.#authority.verifyToken(
       token,
       existing.id,
       existing.version,
@@ -381,8 +387,8 @@ export class MemoryFirstRecall {
         { version, status: 'verified', timestamp: now, actor: token.approver, note: 'approved' },
       ],
     };
-    updated.recordMac = await this.authority.computeMac(updated);
-    await this.repo.upsert(updated);
+    updated.recordMac = await this.#authority.computeMac(updated);
+    await this.#repo.upsert(updated);
     return updated;
   }
 
@@ -393,9 +399,9 @@ export class MemoryFirstRecall {
   ): Promise<VerifiedMemoryRecord | null> {
     const normalizedKey = normalizeQuery(query);
     if (!normalizedKey) return null;
-    const existing = await this.repo.getByNormalizedKey(normalizedKey);
+    const existing = await this.#repo.getByNormalizedKey(normalizedKey);
     if (!existing) return null;
-    const valid = await this.authority.verifyToken(
+    const valid = await this.#authority.verifyToken(
       token,
       existing.id,
       existing.version,
@@ -416,8 +422,8 @@ export class MemoryFirstRecall {
         { version, status: 'superseded', timestamp: now, actor: token.approver, note: 'superseded' },
       ],
     };
-    updated.recordMac = await this.authority.computeMac(updated);
-    await this.repo.upsert(updated);
+    updated.recordMac = await this.#authority.computeMac(updated);
+    await this.#repo.upsert(updated);
     return updated;
   }
 
@@ -438,12 +444,12 @@ export class MemoryFirstRecall {
     const normalizedKey = normalizeQuery(params.query);
     if (!normalizedKey) return null;
 
-    const existing = await this.repo.getByNormalizedKey(normalizedKey);
+    const existing = await this.#repo.getByNormalizedKey(normalizedKey);
     const now = new Date().toISOString();
     const id = existing?.id ?? `mem-${computeSimpleHash(normalizedKey)}`;
     const version = (existing?.version ?? 0) + 1;
     const contentHash = computeSimpleHash(`${normalizedKey}:${params.answer}`);
-    const tokenValid = await this.authority.verifyToken(
+    const tokenValid = await this.#authority.verifyToken(
       params.approvalToken,
       id,
       version,
@@ -479,15 +485,15 @@ export class MemoryFirstRecall {
         { version, status, timestamp: now, actor: approver ?? 'unverified_caller' },
       ],
     };
-    record.recordMac = await this.authority.computeMac(record);
-    await this.repo.upsert(record);
+    record.recordMac = await this.#authority.computeMac(record);
+    await this.#repo.upsert(record);
     return record;
   }
 
   async recall(query: string, minConfidence = 0.8): Promise<RecallResult> {
     const normalized = normalizeQuery(query);
     if (normalized) {
-      const entry = await this.repo.getByNormalizedKey(normalized);
+      const entry = await this.#repo.getByNormalizedKey(normalized);
       if (
         entry &&
         entry.verificationStatus === 'verified' &&
@@ -522,6 +528,6 @@ export class MemoryFirstRecall {
   }
 
   async size(): Promise<number> {
-    return await this.repo.count();
+    return await this.#repo.count();
   }
 }
