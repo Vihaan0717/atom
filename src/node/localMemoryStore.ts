@@ -6,7 +6,11 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { MemoryRecallRepository, VerifiedMemoryRecord } from '../core/memoryFirstRecall';
+import {
+  computeSimpleHash,
+  type MemoryRecallRepository,
+  type VerifiedMemoryRecord,
+} from '../core/memoryFirstRecall';
 
 export interface LocalMemoryStoreStatus {
   ok: boolean;
@@ -24,7 +28,7 @@ export function getDefaultLocalMemoryPath(): string {
 function isValidMemoryRecord(rec: unknown): rec is VerifiedMemoryRecord {
   if (!rec || typeof rec !== 'object') return false;
   const r = rec as Record<string, unknown>;
-  return (
+  const baseValid =
     typeof r.id === 'string' &&
     typeof r.originalQuery === 'string' &&
     typeof r.normalizedKey === 'string' &&
@@ -43,8 +47,15 @@ function isValidMemoryRecord(rec: unknown): rec is VerifiedMemoryRecord {
     typeof r.version === 'number' &&
     Number.isInteger(r.version) &&
     r.version >= 1 &&
-    typeof r.contentHash === 'string'
-  );
+    typeof r.contentHash === 'string';
+
+  if (!baseValid) return false;
+  if (r.contentHash !== computeSimpleHash(`${r.normalizedKey}:${r.answer}`)) return false;
+  if (r.verificationStatus === 'verified') {
+    if (typeof r.approvedBy !== 'string' || !r.approvedBy.trim()) return false;
+    if (r.source === 'model_generated') return false;
+  }
+  return true;
 }
 
 export class LocalFileMemoryRepository implements MemoryRecallRepository {
@@ -87,14 +98,21 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
       if (!Array.isArray(parsed)) {
         throw new Error('Memory store root is not an array.');
       }
+      let discarded = 0;
       for (const rec of parsed) {
         if (isValidMemoryRecord(rec)) {
           this.records.delete(rec.normalizedKey);
           this.records.set(rec.normalizedKey, rec);
+        } else {
+          discarded++;
         }
       }
+      const beforeCap = this.records.size;
       this.enforceCapacity();
-      this.lastError = null;
+      if (this.records.size < beforeCap || discarded > 0) {
+        this.flushToDisk();
+      }
+      this.lastError = discarded > 0 ? `${discarded} malformed record(s) discarded on load.` : null;
     } catch (err) {
       this.records.clear();
       this.lastError = err instanceof Error ? err.message : String(err);

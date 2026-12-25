@@ -28,12 +28,13 @@ describe('MemoryFirstRecall — 1,000+ Deterministic Accuracy Suite', () => {
 
   it.each(memoryCases)('recalls normalized memory: %s', async (storedQ, lookupQ, expectedAns) => {
     const mem = new MemoryFirstRecall();
+    const token = mem.getAuthority().issueToken('test_fixture');
     await mem.storeVerified({
       query: storedQ,
       answer: expectedAns,
       domain: 'general',
       confidence: 0.95,
-      approvedBy: 'test_fixture',
+      approvalToken: token,
     });
     const res = await mem.recall(lookupQ);
     expect(res.hit).toBe(true);

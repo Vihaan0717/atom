@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -99,35 +99,38 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
 
     it('rejects low-confidence records below minConfidence', async () => {
       const mem = new MemoryFirstRecall(new InMemoryRecallRepository());
+      const token = mem.getAuthority().issueToken('owner');
       await mem.storeVerified({
         query: 'bse sensex close',
         answer: '80000',
         verificationStatus: 'verified',
-        approvedBy: 'owner',
+        approvalToken: token,
         confidence: 0.55,
       });
       expect((await mem.recall('bse sensex close', 0.8)).hit).toBe(false);
       expect((await mem.recall('bse sensex close', 0.5)).hit).toBe(true);
     });
 
-    it('increments version on update', async () => {
+    it('increments version on update and retains append-only history', async () => {
       const repo = new InMemoryRecallRepository();
       const mem = new MemoryFirstRecall(repo);
+      const token = mem.getAuthority().issueToken('owner');
       await mem.storeVerified({
         query: 'owner',
         answer: 'V1',
-        approvedBy: 'owner',
+        approvalToken: token,
       });
       const v2 = await mem.storeVerified({
         query: 'owner',
         answer: 'V2',
-        approvedBy: 'owner',
+        approvalToken: token,
       });
       expect(v2?.version).toBe(2);
+      expect(v2?.history?.length).toBe(2);
       expect((await mem.recall('owner')).answer).toBe('V2');
     });
 
-    it('keeps storeCandidate unverified by default and requires explicit approveMemory', async () => {
+    it('keeps storeCandidate unverified by default and requires valid MemoryApprovalToken', async () => {
       const mem = new MemoryFirstRecall(new InMemoryRecallRepository());
       const candidate = await mem.storeCandidate({
         query: 'What is the boiling point of water?',
@@ -137,9 +140,16 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
       expect(candidate?.verificationStatus).toBe('unverified');
       expect((await mem.recall('What is the boiling point of water?')).hit).toBe(false);
 
-      const approved = await mem.approveMemory('What is the boiling point of water?', 'owner', ['physics-101']);
+      // Forged token is rejected
+      expect(
+        await mem.approveMemory('What is the boiling point of water?', { approver: 'owner', signature: 'forged' })
+      ).toBeNull();
+
+      const token = mem.getAuthority().issueToken('owner');
+      const approved = await mem.approveMemory('What is the boiling point of water?', token, ['physics-101']);
       expect(approved?.verificationStatus).toBe('verified');
       expect(approved?.approvedBy).toBe('owner');
+      expect(approved?.history?.length).toBe(2);
       expect((await mem.recall('What is the boiling point of water?')).hit).toBe(true);
 
       // Updating via storeCandidate resets verificationStatus to unverified
@@ -150,7 +160,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
       expect((await mem.recall('What is the boiling point of water?')).hit).toBe(false);
     });
 
-    it('never promotes storeVerified without approvedBy', async () => {
+    it('never promotes storeVerified without valid approvalToken', async () => {
       const mem = new MemoryFirstRecall(new InMemoryRecallRepository());
       const rec = await mem.storeVerified({
         query: 'unapproved fact',
@@ -174,7 +184,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
           answer: 'Cloud-first personal AI OS',
           domain: 'fullstack_uiux',
           source: 'owner_verified',
-          approvedBy: 'owner',
+          approvalToken: mem1.getAuthority().issueToken('owner'),
           evidenceRefs: ['AGENTS.md'],
         });
 
@@ -213,15 +223,55 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
         const repo1 = new LocalFileMemoryRepository(filePath, 3);
         const mem1 = new MemoryFirstRecall(repo1);
         for (let i = 1; i <= 5; i++) {
-          await mem1.storeVerified({ query: `k${i}`, answer: `v${i}`, approvedBy: 'owner' });
+          await mem1.storeVerified({
+            query: `k${i}`,
+            answer: `v${i}`,
+            approvalToken: mem1.getAuthority().issueToken('owner'),
+          });
         }
         expect(repo1.count()).toBe(3);
         expect((await mem1.recall('k1')).hit).toBe(false);
         expect((await mem1.recall('k5')).hit).toBe(true);
 
-        // Reload with smaller maxEntries=2
+        // Reload with smaller maxEntries=2 and verify disk file is also truncated
         const repo2 = new LocalFileMemoryRepository(filePath, 2);
         expect(repo2.count()).toBe(2);
+        const diskRecords = JSON.parse(readFileSync(filePath, 'utf8')) as unknown[];
+        expect(diskRecords.length).toBe(2);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('rejects tampered/malformed individual records on load and reports lastError', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'atom-malformed-'));
+      const filePath = join(dir, 'memory.json');
+      try {
+        writeFileSync(
+          filePath,
+          JSON.stringify([
+            {
+              id: 'mem-bad',
+              originalQuery: 'bad',
+              normalizedKey: 'bad',
+              answer: 'tampered',
+              domain: 'general',
+              verificationStatus: 'verified',
+              confidence: 1,
+              source: 'model_generated',
+              evidenceRefs: [],
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              version: 1,
+              contentHash: 'wrong-hash',
+            },
+          ]),
+          'utf8'
+        );
+        const repo = new LocalFileMemoryRepository(filePath, 100);
+        expect(repo.count()).toBe(0);
+        expect(repo.getStatus().ok).toBe(false);
+        expect(repo.getStatus().lastError).toMatch(/malformed record/i);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -244,7 +294,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
         await mem.storeVerified({
           query: 'What is my project name?',
           answer: 'AEGIS 3.0 / Atom',
-          approvedBy: 'owner',
+          approvalToken: mem.getAuthority().issueToken('owner'),
         });
 
         const browser = new MockBrowserAutomationAdapter();
@@ -290,7 +340,11 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
 import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
 (async () => {
   const mem = new MemoryFirstRecall(new LocalFileMemoryRepository(${JSON.stringify(filePath)}, 50));
-  await mem.storeVerified({ query: 'child proc key', answer: 'persisted across pid', approvedBy: 'owner' });
+  await mem.storeVerified({
+    query: 'child proc key',
+    answer: 'persisted across pid',
+    approvalToken: mem.getAuthority().issueToken('owner'),
+  });
 })();`,
           'utf8'
         );
