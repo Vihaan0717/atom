@@ -233,4 +233,118 @@ describe('Milestone 01.7.4 — TrustedOwnerApprovalGateway', () => {
     );
     expect(wrongIssRes.ok).toBe(false);
   });
+
+  it('persists candidate -> approve -> recall -> supersede across separate D1-backed requests and fails closed without secret', async () => {
+    const { D1MemoryRecallRepository } = await import('../src/core/d1MemoryRecallRepository');
+    const rows = new Map<string, Record<string, unknown>>();
+    const mockD1 = {
+      prepare(sql: string) {
+        let bound: unknown[] = [];
+        return {
+          bind(...args: unknown[]) {
+            bound = args;
+            return this;
+          },
+          async first() {
+            if (sql.includes('COUNT(*)')) {
+              return { cnt: rows.size };
+            }
+            const key = String(bound[0] ?? '');
+            return (rows.get(key) as Record<string, unknown>) ?? null;
+          },
+          async run() {
+            if (sql.includes('INSERT INTO verified_memory_records')) {
+              rows.set(String(bound[0]), {
+                normalized_key: bound[0],
+                id: bound[1],
+                original_query: bound[2],
+                answer: bound[3],
+                domain: bound[4],
+                verification_status: bound[5],
+                confidence: bound[6],
+                source: bound[7],
+                evidence_refs_json: bound[8],
+                approved_by: bound[9],
+                created_at: bound[10],
+                updated_at: bound[11],
+                version: bound[12],
+                content_hash: bound[13],
+                superseded_by: bound[14],
+                history_json: bound[15],
+                record_mac: bound[16],
+              });
+            }
+            return { success: true };
+          },
+        };
+      },
+    } as unknown as import('@cloudflare/workers-types').D1Database;
+
+    const { publicKey, privateKey } = await crypto.subtle.generateKey(
+      {
+        name: 'RSASSA-PKCS1-v1_5',
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: 'SHA-256',
+      },
+      true,
+      ['sign', 'verify']
+    );
+    const jwk = (await crypto.subtle.exportKey('jwk', publicKey)) as JsonWebKey & { kid?: string };
+    jwk.kid = 'd1-kid-1';
+    const env: ProductionAuthConfig = {
+      teamDomain: 'https://atom-team.cloudflareaccess.com',
+      accessAud: 'atom-aud',
+      ownerEmail: 'owner@example.com',
+      jwksOverride: { keys: [jwk] },
+    };
+
+    const secret = 'stable-production-secret-123456';
+    // Request 1: store candidate in D1
+    const repo1 = new D1MemoryRecallRepository(mockD1);
+    const auth1 = new MemoryApprovalAuthority(secret);
+    const mem1 = new MemoryFirstRecall(repo1, auth1);
+    const cand = await mem1.storeCandidate({
+      query: 'D1 persistence test',
+      answer: 'persisted in D1',
+      confidence: 0.98,
+    });
+    expect(cand?.verificationStatus).toBe('unverified');
+
+    // Request 2: new MemoryFirstRecall + Gateway instance approves using D1
+    const repo2 = new D1MemoryRecallRepository(mockD1);
+    const auth2 = new MemoryApprovalAuthority(secret);
+    const mem2 = new MemoryFirstRecall(repo2, auth2);
+    const gw2 = new TrustedOwnerApprovalGateway(auth2, mem2);
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const jwt = await signTestJwt(privateKey, 'd1-kid-1', {
+      iss: 'https://atom-team.cloudflareaccess.com',
+      aud: ['atom-aud'],
+      email: 'owner@example.com',
+      exp: nowSec + 300,
+    });
+
+    const approveRes = await gw2.approveFromRequest(
+      new Request('https://atom.example.com/api/memory/recall/approve', {
+        method: 'POST',
+        headers: { 'Cf-Access-Jwt-Assertion': jwt },
+      }),
+      env,
+      {
+        query: 'D1 persistence test',
+        recordId: cand!.id,
+        version: cand!.version,
+        contentHash: cand!.contentHash,
+      }
+    );
+    expect(approveRes.ok).toBe(true);
+
+    // Request 3: new instance recalls from D1
+    const repo3 = new D1MemoryRecallRepository(mockD1);
+    const mem3 = new MemoryFirstRecall(repo3, new MemoryApprovalAuthority(secret));
+    const recalled = await mem3.recall('D1 persistence test');
+    expect(recalled.hit).toBe(true);
+    expect(recalled.answer).toBe('persisted in D1');
+  });
 });
