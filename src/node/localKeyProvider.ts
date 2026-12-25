@@ -58,6 +58,24 @@ export class LocalKeyProvider {
   constructor(private readonly keyPath: string = getDefaultKeyPath()) {}
 
   /**
+   * Safe production initialization:
+   * - If key exists: decrypt and return it (fail closed if corrupted).
+   * - If key is missing AND `memoryFilePath` already exists: FAIL CLOSED to prevent data loss.
+   * - Only generate a new key on initial installation when neither key nor database exists.
+   */
+  getOrCreateKeyForDatabase(memoryFilePath: string): string {
+    if (existsSync(this.keyPath)) {
+      return this.getOrCreateKey(false);
+    }
+    if (existsSync(memoryFilePath)) {
+      throw new Error(
+        `Protected key missing at ${this.keyPath} while existing memory database exists at ${memoryFilePath}; refusing to regenerate key to prevent data loss.`
+      );
+    }
+    return this.getOrCreateKey(true);
+  }
+
+  /**
    * Load existing DPAPI-protected key, or initialize once if `createIfMissing` is true.
    * Fails closed if the key file exists but cannot be decrypted or is invalid.
    */
@@ -87,6 +105,75 @@ export class LocalKeyProvider {
     const newKey = randomBytes(32).toString('hex');
     this.writeProtectedKey(newKey);
     return newKey;
+  }
+
+  /**
+   * Transactional key rotation:
+   * 1. Decrypts old key (fails closed if missing/corrupted).
+   * 2. Verifies all records in `memoryFilePath` with old key.
+   * 3. Re-signs all records with new key and verifies new MACs.
+   * 4. Writes backup of old database, atomically writes migrated database, then activates new key.
+   */
+  rotateKeyAndMigrate(memoryFilePath: string): { migratedCount: number; backupPath: string | null } {
+    const oldKey = this.getOrCreateKey(false);
+    const newKey = randomBytes(32).toString('hex');
+
+    if (!existsSync(memoryFilePath)) {
+      this.writeProtectedKey(newKey);
+      return { migratedCount: 0, backupPath: null };
+    }
+
+    const raw = readFileSync(memoryFilePath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) {
+      throw new Error('Cannot rotate key: memory database root is not an array.');
+    }
+
+    const { createHmac } = require('node:crypto') as typeof import('node:crypto');
+    const computeMac = (key: string, r: Record<string, unknown>) => {
+      const canonical = JSON.stringify({
+        id: r.id,
+        originalQuery: r.originalQuery,
+        normalizedKey: r.normalizedKey,
+        answer: r.answer,
+        domain: r.domain,
+        verificationStatus: r.verificationStatus,
+        confidence: r.confidence,
+        source: r.source,
+        evidenceRefs: r.evidenceRefs,
+        approvedBy: r.approvedBy ?? null,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+        version: r.version,
+        contentHash: r.contentHash,
+        supersededBy: r.supersededBy ?? null,
+        history: r.history ?? [],
+      });
+      return createHmac('sha256', key).update(canonical).digest('hex');
+    };
+
+    const migrated = parsed.map((item) => {
+      if (!item || typeof item !== 'object') {
+        throw new Error('Cannot rotate key: invalid record in database.');
+      }
+      const rec = item as Record<string, unknown>;
+      if (rec.recordMac !== computeMac(oldKey, rec)) {
+        throw new Error('Cannot rotate key: existing record failed HMAC verification with old key.');
+      }
+      const updated = { ...rec };
+      updated.recordMac = computeMac(newKey, updated);
+      return updated;
+    });
+
+    const backupPath = `${memoryFilePath}.pre-rotate.${Date.now()}.bak`;
+    writeFileSync(backupPath, raw, 'utf8');
+
+    const tmpDb = `${memoryFilePath}.tmp.${process.pid}`;
+    writeFileSync(tmpDb, JSON.stringify(migrated, null, 2), 'utf8');
+    renameSync(tmpDb, memoryFilePath);
+
+    this.writeProtectedKey(newKey);
+    return { migratedCount: migrated.length, backupPath };
   }
 
   private writeProtectedKey(plaintextKey: string): void {

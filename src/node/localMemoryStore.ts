@@ -142,10 +142,16 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
       }
       const beforeCap = this.records.size;
       this.enforceCapacity();
-      if (this.records.size < beforeCap || discarded > 0) {
+      if (discarded > 0) {
+        // NEVER overwrite memory.json when HMAC/validation fails; preserve original database untouched.
+        this.records.clear();
+        this.lastError = `${discarded} record(s) failed integrity verification; original database preserved untouched on disk.`;
+        return;
+      }
+      if (this.records.size < beforeCap) {
         this.flushToDisk();
       }
-      this.lastError = discarded > 0 ? `${discarded} malformed record(s) discarded on load.` : null;
+      this.lastError = null;
     } catch (err) {
       this.records.clear();
       this.lastError = err instanceof Error ? err.message : String(err);
@@ -182,7 +188,8 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
   }
 
   getByNormalizedKey(normalizedKey: string): VerifiedMemoryRecord | null {
-    return this.records.get(normalizedKey) ?? null;
+    const rec = this.records.get(normalizedKey);
+    return rec ? structuredClone(rec) : null;
   }
 
   upsert(record: VerifiedMemoryRecord): void {

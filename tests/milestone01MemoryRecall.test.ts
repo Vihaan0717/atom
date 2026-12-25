@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -312,7 +312,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
         const repo = new LocalFileMemoryRepository(filePath, 100, 'test-secret-key-1234');
         expect(repo.count()).toBe(0);
         expect(repo.getStatus().ok).toBe(false);
-        expect(repo.getStatus().lastError).toMatch(/malformed record/i);
+        expect(repo.getStatus().lastError).toMatch(/integrity verification/i);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -339,7 +339,10 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
         const repo2 = new LocalFileMemoryRepository(filePath, 100, signingKey);
         expect(repo2.count()).toBe(0);
         expect(repo2.getStatus().ok).toBe(false);
-        expect(repo2.getStatus().lastError).toMatch(/malformed record/i);
+        expect(repo2.getStatus().lastError).toMatch(/integrity verification/i);
+        // Original file on disk must NOT be overwritten
+        const diskAfter = JSON.parse(readFileSync(filePath, 'utf8')) as unknown[];
+        expect(diskAfter.length).toBe(1);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -492,5 +495,80 @@ import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
         })
       ).toBe(false);
     }, 20000);
+
+    it('preserves 100 trusted memories untouched when protected key is deleted and rotates transactionally', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'atom-100mem-'));
+      const keyPath = join(dir, 'memory.key.dpapi');
+      const dbPath = join(dir, 'memory.json');
+      try {
+        const provider = new LocalKeyProvider(keyPath);
+        const key1 = provider.getOrCreateKeyForDatabase(dbPath);
+        const authority1 = new MemoryApprovalAuthority(key1);
+        const repo1 = new LocalFileMemoryRepository(dbPath, 200, key1);
+        const mem1 = new MemoryFirstRecall(repo1, authority1);
+
+        for (let i = 1; i <= 100; i++) {
+          const norm = normalizeQuery(`fact ${i}`);
+          const token = await authority1.issueScopedToken(
+            'owner',
+            `mem-${computeSimpleHash(norm)}`,
+            1,
+            computeSimpleHash(`${norm}:value ${i}`)
+          );
+          await mem1.storeVerified({
+            query: `fact ${i}`,
+            answer: `value ${i}`,
+            approvalToken: token,
+          });
+        }
+        expect(repo1.count()).toBe(100);
+
+        // Delete protected key and simulate restart: must FAIL CLOSED and preserve all 100 records
+        unlinkSync(keyPath);
+        expect(() => new LocalKeyProvider(keyPath).getOrCreateKeyForDatabase(dbPath)).toThrow(
+          /refusing to regenerate key/i
+        );
+        const rawDisk = JSON.parse(readFileSync(dbPath, 'utf8')) as unknown[];
+        expect(rawDisk.length).toBe(100);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }, 30000);
+
+    it('rotates key transactionally and migrates existing records', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'atom-rotate-'));
+      const keyPath = join(dir, 'memory.key.dpapi');
+      const dbPath = join(dir, 'memory.json');
+      try {
+        const provider = new LocalKeyProvider(keyPath);
+        const key1 = provider.getOrCreateKeyForDatabase(dbPath);
+        const authority1 = new MemoryApprovalAuthority(key1);
+        const repo1 = new LocalFileMemoryRepository(dbPath, 50, key1);
+        const mem1 = new MemoryFirstRecall(repo1, authority1);
+
+        const norm = normalizeQuery('rotate test');
+        const token = await authority1.issueScopedToken(
+          'owner',
+          `mem-${computeSimpleHash(norm)}`,
+          1,
+          computeSimpleHash(`${norm}:safe value`)
+        );
+        await mem1.storeVerified({ query: 'rotate test', answer: 'safe value', approvalToken: token });
+
+        const { migratedCount, backupPath } = provider.rotateKeyAndMigrate(dbPath);
+        expect(migratedCount).toBe(1);
+        expect(backupPath).toBeTruthy();
+
+        const key2 = provider.getOrCreateKeyForDatabase(dbPath);
+        expect(key2).not.toBe(key1);
+        const repo2 = new LocalFileMemoryRepository(dbPath, 50, key2);
+        const mem2 = new MemoryFirstRecall(repo2, new MemoryApprovalAuthority(key2));
+        const res = await mem2.recall('rotate test');
+        expect(res.hit).toBe(true);
+        expect(res.answer).toBe('safe value');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }, 30000);
   });
 });

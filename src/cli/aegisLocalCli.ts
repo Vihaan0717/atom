@@ -73,10 +73,11 @@ async function main(): Promise<void> {
     killSwitch,
     changeGate
   );
+  const memoryPath = getDefaultLocalMemoryPath();
   const keyProvider = new LocalKeyProvider();
-  const signingKey = keyProvider.getOrCreateKey(true);
+  const signingKey = keyProvider.getOrCreateKeyForDatabase(memoryPath);
   const authority = new MemoryApprovalAuthority(signingKey);
-  const memoryRepo = new LocalFileMemoryRepository(getDefaultLocalMemoryPath(), 5000, signingKey);
+  const memoryRepo = new LocalFileMemoryRepository(memoryPath, 5000, signingKey);
   const memoryRecall = new MemoryFirstRecall(memoryRepo, authority);
   const runner = new LocalActionRunner(
     browser,
