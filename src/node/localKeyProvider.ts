@@ -148,6 +148,10 @@ export class LocalKeyProvider {
 
     if (journal.stage === 'key_activated') {
       const newKey = dpapiUnprotect(journal.protectedNewKey);
+      this.verifyDbRecordsWithKey(memoryFilePath, newKey);
+      if (!existsSync(this.keyPath) || this.loadExistingKey() !== newKey) {
+        this.writeProtectedKey(newKey);
+      }
       unlinkSync(journalPath);
       return newKey;
     }
