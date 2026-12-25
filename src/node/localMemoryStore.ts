@@ -27,8 +27,25 @@ export function getDefaultLocalMemoryPath(): string {
 }
 
 function computeSyncRecordMac(signingKey: string, r: VerifiedMemoryRecord): string {
-  const payload = `${r.id}|${r.normalizedKey}|${r.answer}|${r.verificationStatus}|${r.approvedBy ?? ''}|${r.confidence}|${r.source}|${r.version}|${JSON.stringify(r.history ?? [])}`;
-  return createHmac('sha256', signingKey).update(payload).digest('hex');
+  const canonical = JSON.stringify({
+    id: r.id,
+    originalQuery: r.originalQuery,
+    normalizedKey: r.normalizedKey,
+    answer: r.answer,
+    domain: r.domain,
+    verificationStatus: r.verificationStatus,
+    confidence: r.confidence,
+    source: r.source,
+    evidenceRefs: r.evidenceRefs,
+    approvedBy: r.approvedBy ?? null,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+    version: r.version,
+    contentHash: r.contentHash,
+    supersededBy: r.supersededBy ?? null,
+    history: r.history ?? [],
+  });
+  return createHmac('sha256', signingKey).update(canonical).digest('hex');
 }
 
 function isValidMemoryRecord(rec: unknown, signingKey?: string): rec is VerifiedMemoryRecord {
@@ -77,10 +94,13 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
   constructor(
     private readonly filePath: string,
     private readonly maxEntries = 5000,
-    private readonly signingKey?: string
+    private readonly signingKey: string
   ) {
     if (!Number.isInteger(maxEntries) || maxEntries < 1) {
       throw new RangeError('maxEntries must be a positive integer.');
+    }
+    if (!signingKey || signingKey.length < 8) {
+      throw new Error('A valid signingKey is required for LocalFileMemoryRepository.');
     }
     this.loadFromDisk();
   }

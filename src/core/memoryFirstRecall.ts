@@ -207,28 +207,49 @@ async function hmacSha256Hex(secret: string, message: string): Promise<string> {
     .join('');
 }
 
+export type OwnerAuthKind = 'cloudflare_access' | 'os_local_owner';
+
+export interface OwnerPrincipal {
+  readonly id: string;
+  readonly kind: OwnerAuthKind;
+  readonly authenticated: boolean;
+  readonly permissions: readonly string[];
+}
+
+export function authorizeOwnerPrincipal(principal: OwnerPrincipal | null | undefined): boolean {
+  if (!principal || !principal.authenticated || !principal.id.trim()) return false;
+  return principal.permissions.includes('memory:approve');
+}
+
 export async function computeRecordMac(
   signingKey: string,
-  r: Pick<
-    VerifiedMemoryRecord,
-    | 'id'
-    | 'normalizedKey'
-    | 'answer'
-    | 'verificationStatus'
-    | 'approvedBy'
-    | 'confidence'
-    | 'source'
-    | 'version'
-    | 'history'
-  >
+  r: Omit<VerifiedMemoryRecord, 'recordMac'>
 ): Promise<string> {
-  const payload = `${r.id}|${r.normalizedKey}|${r.answer}|${r.verificationStatus}|${r.approvedBy ?? ''}|${r.confidence}|${r.source}|${r.version}|${JSON.stringify(r.history ?? [])}`;
-  return hmacSha256Hex(signingKey, payload);
+  const canonical = JSON.stringify({
+    id: r.id,
+    originalQuery: r.originalQuery,
+    normalizedKey: r.normalizedKey,
+    answer: r.answer,
+    domain: r.domain,
+    verificationStatus: r.verificationStatus,
+    confidence: r.confidence,
+    source: r.source,
+    evidenceRefs: r.evidenceRefs,
+    approvedBy: r.approvedBy ?? null,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+    version: r.version,
+    contentHash: r.contentHash,
+    supersededBy: r.supersededBy ?? null,
+    history: r.history ?? [],
+  });
+  return hmacSha256Hex(signingKey, canonical);
 }
 
 /**
  * Trusted approval authority. Held only by owner/SecurityGateway bootstrap,
  * NEVER exposed on MemoryFirstRecall or as an AI tool.
+ * Does NOT expose its raw signing key.
  */
 export class MemoryApprovalAuthority {
   private readonly secret: string;
@@ -237,8 +258,8 @@ export class MemoryApprovalAuthority {
     this.secret = secret;
   }
 
-  getSigningKey(): string {
-    return this.secret;
+  async computeMac(record: Omit<VerifiedMemoryRecord, 'recordMac'>): Promise<string> {
+    return computeRecordMac(this.secret, record);
   }
 
   async issueScopedToken(
@@ -318,7 +339,7 @@ export class MemoryFirstRecall {
       contentHash: computeSimpleHash(`${normalizedKey}:${params.answer}`),
       history,
     };
-    record.recordMac = await computeRecordMac(this.authority.getSigningKey(), record);
+    record.recordMac = await this.authority.computeMac(record);
     await this.repo.upsert(record);
     return record;
   }
@@ -358,7 +379,7 @@ export class MemoryFirstRecall {
         { version, status: 'verified', timestamp: now, actor: token.approver, note: 'approved' },
       ],
     };
-    updated.recordMac = await computeRecordMac(this.authority.getSigningKey(), updated);
+    updated.recordMac = await this.authority.computeMac(updated);
     await this.repo.upsert(updated);
     return updated;
   }
@@ -393,7 +414,7 @@ export class MemoryFirstRecall {
         { version, status: 'superseded', timestamp: now, actor: token.approver, note: 'superseded' },
       ],
     };
-    updated.recordMac = await computeRecordMac(this.authority.getSigningKey(), updated);
+    updated.recordMac = await this.authority.computeMac(updated);
     await this.repo.upsert(updated);
     return updated;
   }
@@ -456,7 +477,7 @@ export class MemoryFirstRecall {
         { version, status, timestamp: now, actor: approver ?? 'unverified_caller' },
       ],
     };
-    record.recordMac = await computeRecordMac(this.authority.getSigningKey(), record);
+    record.recordMac = await this.authority.computeMac(record);
     await this.repo.upsert(record);
     return record;
   }

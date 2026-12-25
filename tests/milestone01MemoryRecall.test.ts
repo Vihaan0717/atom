@@ -8,10 +8,12 @@ import {
   InMemoryRecallRepository,
   MemoryApprovalAuthority,
   MemoryFirstRecall,
+  authorizeOwnerPrincipal,
   computeSimpleHash,
   evaluateSafeArithmetic,
   normalizeQuery,
 } from '../src/core/memoryFirstRecall';
+import { LocalKeyProvider } from '../src/node/localKeyProvider';
 import { LocalFileMemoryRepository, getDefaultLocalMemoryPath } from '../src/node/localMemoryStore';
 import { LocalActionRunner, type AppLauncher } from '../src/core/localActionRunner';
 import { MockBrowserAutomationAdapter } from '../src/core/browserAutomation';
@@ -200,8 +202,8 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
       const dir = mkdtempSync(join(tmpdir(), 'atom-mem-'));
       const filePath = join(dir, 'memory.json');
       try {
-        const authority = new MemoryApprovalAuthority('test-secret');
-        const repo1 = new LocalFileMemoryRepository(filePath, 100);
+        const authority = new MemoryApprovalAuthority('test-secret-key-1234');
+        const repo1 = new LocalFileMemoryRepository(filePath, 100, 'test-secret-key-1234');
         const mem1 = new MemoryFirstRecall(repo1, authority);
         const norm = normalizeQuery('What is Atom?');
         const token = await authority.issueScopedToken(
@@ -220,7 +222,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
         });
 
         // Simulate process restart with a fresh repository instance
-        const repo2 = new LocalFileMemoryRepository(filePath, 100);
+        const repo2 = new LocalFileMemoryRepository(filePath, 100, 'test-secret-key-1234');
         const mem2 = new MemoryFirstRecall(repo2);
         const res = await mem2.recall('what is atom?');
         expect(res.hit).toBe(true);
@@ -237,7 +239,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
       const filePath = join(dir, 'memory.json');
       try {
         writeFileSync(filePath, '{corrupted-json!!!', 'utf8');
-        const repo = new LocalFileMemoryRepository(filePath, 100);
+        const repo = new LocalFileMemoryRepository(filePath, 100, 'test-secret-key-1234');
         expect(repo.count()).toBe(0);
         expect(repo.getStatus().ok).toBe(false);
         const backups = readdirSync(dir).filter((f) => f.startsWith('memory.json.corrupt.'));
@@ -251,8 +253,8 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
       const dir = mkdtempSync(join(tmpdir(), 'atom-cap-'));
       const filePath = join(dir, 'memory.json');
       try {
-        const authority = new MemoryApprovalAuthority('test-secret');
-        const repo1 = new LocalFileMemoryRepository(filePath, 3);
+        const authority = new MemoryApprovalAuthority('test-secret-key-1234');
+        const repo1 = new LocalFileMemoryRepository(filePath, 3, 'test-secret-key-1234');
         const mem1 = new MemoryFirstRecall(repo1, authority);
         for (let i = 1; i <= 5; i++) {
           const norm = normalizeQuery(`k${i}`);
@@ -273,7 +275,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
         expect((await mem1.recall('k5')).hit).toBe(true);
 
         // Reload with smaller maxEntries=2 and verify disk file is also truncated
-        const repo2 = new LocalFileMemoryRepository(filePath, 2);
+        const repo2 = new LocalFileMemoryRepository(filePath, 2, 'test-secret-key-1234');
         expect(repo2.count()).toBe(2);
         const diskRecords = JSON.parse(readFileSync(filePath, 'utf8')) as unknown[];
         expect(diskRecords.length).toBe(2);
@@ -307,7 +309,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
           ]),
           'utf8'
         );
-        const repo = new LocalFileMemoryRepository(filePath, 100);
+        const repo = new LocalFileMemoryRepository(filePath, 100, 'test-secret-key-1234');
         expect(repo.count()).toBe(0);
         expect(repo.getStatus().ok).toBe(false);
         expect(repo.getStatus().lastError).toMatch(/malformed record/i);
@@ -355,8 +357,8 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
       const dir = mkdtempSync(join(tmpdir(), 'atom-runner-'));
       const filePath = join(dir, 'memory.json');
       try {
-        const authority = new MemoryApprovalAuthority('test-secret');
-        const repo = new LocalFileMemoryRepository(filePath, 100);
+        const authority = new MemoryApprovalAuthority('test-secret-key-1234');
+        const repo = new LocalFileMemoryRepository(filePath, 100, 'test-secret-key-1234');
         const mem = new MemoryFirstRecall(repo, authority);
         const norm = normalizeQuery('What is my project name?');
         const token = await authority.issueScopedToken(
@@ -413,8 +415,8 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
           `import { LocalFileMemoryRepository } from ${JSON.stringify(localMemUrl)};
 import { MemoryApprovalAuthority, MemoryFirstRecall, computeSimpleHash, normalizeQuery } from ${JSON.stringify(recallUrl)};
 (async () => {
-  const authority = new MemoryApprovalAuthority('proc-secret');
-  const mem = new MemoryFirstRecall(new LocalFileMemoryRepository(${JSON.stringify(filePath)}, 50), authority);
+  const authority = new MemoryApprovalAuthority('proc-secret-key-1234');
+  const mem = new MemoryFirstRecall(new LocalFileMemoryRepository(${JSON.stringify(filePath)}, 50, 'proc-secret-key-1234'), authority);
   const norm = normalizeQuery('child proc key');
   const token = await authority.issueScopedToken('owner', \`mem-\${computeSimpleHash(norm)}\`, 1, computeSimpleHash(\`\${norm}:persisted across pid\`));
   await mem.storeVerified({ query: 'child proc key', answer: 'persisted across pid', approvalToken: token });
@@ -426,7 +428,7 @@ import { MemoryApprovalAuthority, MemoryFirstRecall, computeSimpleHash, normaliz
           `import { LocalFileMemoryRepository } from ${JSON.stringify(localMemUrl)};
 import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
 (async () => {
-  const mem = new MemoryFirstRecall(new LocalFileMemoryRepository(${JSON.stringify(filePath)}, 50));
+  const mem = new MemoryFirstRecall(new LocalFileMemoryRepository(${JSON.stringify(filePath)}, 50, 'proc-secret-key-1234'));
   const r = await mem.recall('child proc key');
   console.log(JSON.stringify(r));
 })();`,
@@ -446,5 +448,49 @@ import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
         rmSync(dir, { recursive: true, force: true });
       }
     }, 30000);
+
+    it('enforces LocalKeyProvider DPAPI lifecycle and OwnerPrincipal authorization', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'atom-dpapi-'));
+      const keyPath = join(dir, 'memory.key.dpapi');
+      try {
+        const provider = new LocalKeyProvider(keyPath);
+        expect(() => provider.getOrCreateKey(false)).toThrow(/missing/i);
+
+        const k1 = provider.getOrCreateKey(true);
+        const k2 = provider.getOrCreateKey(false);
+        expect(k1.length).toBeGreaterThanOrEqual(64);
+        expect(k2).toBe(k1);
+
+        const rotated = provider.rotateKey();
+        expect(rotated).not.toBe(k1);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+
+      expect(
+        authorizeOwnerPrincipal({
+          id: 'owner@example.com',
+          kind: 'cloudflare_access',
+          authenticated: true,
+          permissions: ['memory:approve'],
+        })
+      ).toBe(true);
+      expect(
+        authorizeOwnerPrincipal({
+          id: 'jarvis-agent',
+          kind: 'os_local_owner',
+          authenticated: true,
+          permissions: ['memory:read'],
+        })
+      ).toBe(false);
+      expect(
+        authorizeOwnerPrincipal({
+          id: 'anon',
+          kind: 'cloudflare_access',
+          authenticated: false,
+          permissions: ['memory:approve'],
+        })
+      ).toBe(false);
+    }, 20000);
   });
 });

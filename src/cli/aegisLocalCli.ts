@@ -9,8 +9,9 @@ import {
 } from '../core/browserAutomation';
 import { ExecutionKillSwitch } from '../core/executionKillSwitch';
 import { LocalActionRunner, type AllowlistedApp, type AppLauncher } from '../core/localActionRunner';
-import { MemoryFirstRecall } from '../core/memoryFirstRecall';
+import { MemoryApprovalAuthority, MemoryFirstRecall } from '../core/memoryFirstRecall';
 import { ObservationChangeGate } from '../core/observationChangeGate';
+import { LocalKeyProvider } from '../node/localKeyProvider';
 import { LocalFileMemoryRepository, getDefaultLocalMemoryPath } from '../node/localMemoryStore';
 
 class WindowsDesktopBrowserAdapter extends MockBrowserAutomationAdapter {
@@ -72,8 +73,11 @@ async function main(): Promise<void> {
     killSwitch,
     changeGate
   );
-  const memoryRepo = new LocalFileMemoryRepository(getDefaultLocalMemoryPath(), 5000);
-  const memoryRecall = new MemoryFirstRecall(memoryRepo);
+  const keyProvider = new LocalKeyProvider();
+  const signingKey = keyProvider.getOrCreateKey(true);
+  const authority = new MemoryApprovalAuthority(signingKey);
+  const memoryRepo = new LocalFileMemoryRepository(getDefaultLocalMemoryPath(), 5000, signingKey);
+  const memoryRecall = new MemoryFirstRecall(memoryRepo, authority);
   const runner = new LocalActionRunner(
     browser,
     windowsAppLauncher,
