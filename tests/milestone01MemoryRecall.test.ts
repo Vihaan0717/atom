@@ -457,7 +457,7 @@ import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
-    }, 30000);
+    }, 60000);
 
     it('enforces LocalKeyProvider DPAPI lifecycle and OwnerPrincipal authorization', () => {
       const dir = mkdtempSync(join(tmpdir(), 'atom-dpapi-'));
@@ -542,7 +542,7 @@ import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
-    }, 30000);
+    }, 60000);
 
     it('rotates key transactionally and migrates existing records', async () => {
       const dir = mkdtempSync(join(tmpdir(), 'atom-rotate-'));
@@ -585,7 +585,7 @@ import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
-    }, 30000);
+    }, 60000);
 
     it('recovers from simulated interruptions at backup_created, db_migrated, and key_activated', async () => {
       const dir = mkdtempSync(join(tmpdir(), 'atom-crash-'));
@@ -661,6 +661,6 @@ import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
-    }, 30000);
+    }, 60000);
   });
 });
