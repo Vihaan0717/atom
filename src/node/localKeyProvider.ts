@@ -65,32 +65,94 @@ export interface RotationJournal {
 export class LocalKeyProvider {
   constructor(private readonly keyPath: string = getDefaultKeyPath()) {}
 
+  private writeJournalAtomic(journalPath: string, journal: RotationJournal): void {
+    const tmp = `${journalPath}.tmp.${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(journal, null, 2), 'utf8');
+    renameSync(tmp, journalPath);
+  }
+
+  private verifyDbRecordsWithKey(filePath: string, key: string): void {
+    const raw = readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) {
+      throw new Error('Database root is not an array.');
+    }
+    const { createHmac } = require('node:crypto') as typeof import('node:crypto');
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') {
+        throw new Error('Invalid record in database.');
+      }
+      const r = item as Record<string, unknown>;
+      const canonical = JSON.stringify({
+        id: r.id,
+        originalQuery: r.originalQuery,
+        normalizedKey: r.normalizedKey,
+        answer: r.answer,
+        domain: r.domain,
+        verificationStatus: r.verificationStatus,
+        confidence: r.confidence,
+        source: r.source,
+        evidenceRefs: r.evidenceRefs,
+        approvedBy: r.approvedBy ?? null,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+        version: r.version,
+        contentHash: r.contentHash,
+        supersededBy: r.supersededBy ?? null,
+        history: r.history ?? [],
+      });
+      const expected = createHmac('sha256', key).update(canonical).digest('hex');
+      if (r.recordMac !== expected) {
+        throw new Error('Record failed HMAC verification during rotation recovery.');
+      }
+    }
+  }
+
   private recoverIncompleteRotation(memoryFilePath: string): string | null {
     const journalPath = `${memoryFilePath}.rotation-journal.json`;
     if (!existsSync(journalPath)) return null;
 
     const raw = readFileSync(journalPath, 'utf8');
     const journal = JSON.parse(raw) as RotationJournal;
+    if (
+      !journal ||
+      typeof journal.backupPath !== 'string' ||
+      typeof journal.protectedOldKey !== 'string' ||
+      typeof journal.protectedNewKey !== 'string'
+    ) {
+      throw new Error('Invalid rotation journal schema; failing closed.');
+    }
+
     if (journal.stage === 'backup_created') {
-      // Roll back to pre-rotation backup and old key
-      if (existsSync(journal.backupPath)) {
-        const bak = readFileSync(journal.backupPath, 'utf8');
-        writeFileSync(memoryFilePath, bak, 'utf8');
+      if (!existsSync(journal.backupPath)) {
+        throw new Error('Rotation backup missing; failing closed without deleting journal.');
       }
       const oldKey = dpapiUnprotect(journal.protectedOldKey);
+      this.verifyDbRecordsWithKey(journal.backupPath, oldKey);
+      const bak = readFileSync(journal.backupPath, 'utf8');
+      const tmpDb = `${memoryFilePath}.tmp.${process.pid}`;
+      writeFileSync(tmpDb, bak, 'utf8');
+      renameSync(tmpDb, memoryFilePath);
       unlinkSync(journalPath);
       return oldKey;
     }
+
     if (journal.stage === 'db_migrated') {
-      // Complete key activation
       const newKey = dpapiUnprotect(journal.protectedNewKey);
+      this.verifyDbRecordsWithKey(memoryFilePath, newKey);
       this.writeProtectedKey(newKey);
+      this.writeJournalAtomic(journalPath, { ...journal, stage: 'key_activated' });
       unlinkSync(journalPath);
       return newKey;
     }
-    // stage === 'key_activated'
-    unlinkSync(journalPath);
-    return dpapiUnprotect(journal.protectedNewKey);
+
+    if (journal.stage === 'key_activated') {
+      const newKey = dpapiUnprotect(journal.protectedNewKey);
+      unlinkSync(journalPath);
+      return newKey;
+    }
+
+    throw new Error('Unknown rotation journal stage; failing closed.');
   }
 
   /**
@@ -116,11 +178,14 @@ export class LocalKeyProvider {
     return this.getOrCreateKey(true);
   }
 
+  loadExistingKey(): string {
+    return this.getOrCreateKey(false);
+  }
+
   /**
-   * Load existing DPAPI-protected key, or initialize once if `createIfMissing` is true.
-   * Fails closed if the key file exists but cannot be decrypted or is invalid.
+   * Private: never expose unrestricted key creation to external callers.
    */
-  getOrCreateKey(createIfMissing = true): string {
+  private getOrCreateKey(createIfMissing: boolean): string {
     if (existsSync(this.keyPath)) {
       const protectedText = readFileSync(this.keyPath, 'utf8').trim();
       if (!protectedText) {
@@ -212,16 +277,18 @@ export class LocalKeyProvider {
       protectedNewKey: dpapiProtect(newKey),
       startedAt: new Date().toISOString(),
     };
-    writeFileSync(journalPath, JSON.stringify(journal, null, 2), 'utf8');
+    this.writeJournalAtomic(journalPath, journal);
 
     const tmpDb = `${memoryFilePath}.tmp.${process.pid}`;
     writeFileSync(tmpDb, JSON.stringify(migrated, null, 2), 'utf8');
     renameSync(tmpDb, memoryFilePath);
 
     journal.stage = 'db_migrated';
-    writeFileSync(journalPath, JSON.stringify(journal, null, 2), 'utf8');
+    this.writeJournalAtomic(journalPath, journal);
 
     this.writeProtectedKey(newKey);
+    journal.stage = 'key_activated';
+    this.writeJournalAtomic(journalPath, journal);
     unlinkSync(journalPath);
     return { migratedCount: migrated.length, backupPath };
   }

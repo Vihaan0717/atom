@@ -263,13 +263,15 @@ export class MemoryApprovalAuthority {
   }
 
   async issueScopedToken(
-    approver: string,
+    principal: OwnerPrincipal,
     recordId: string,
     version: number,
     contentHash: string
   ): Promise<MemoryApprovalToken> {
-    const clean = approver.trim();
-    if (!clean) throw new Error('Approver identity cannot be empty.');
+    if (!authorizeOwnerPrincipal(principal)) {
+      throw new Error('Unauthorized: valid authenticated OwnerPrincipal with memory:approve is required.');
+    }
+    const clean = principal.id.trim();
     const payload = `${clean}|${recordId}|${version}|${contentHash}`;
     const signature = await hmacSha256Hex(this.secret, payload);
     return { approver: clean, recordId, version, contentHash, signature };

@@ -34,7 +34,7 @@ describe('MemoryFirstRecall — 1,000+ Deterministic Accuracy Suite', () => {
     const mem = new MemoryFirstRecall(undefined, authority);
     const norm = normalizeQuery(storedQ);
     const token = await authority.issueScopedToken(
-      'test_fixture',
+      { id: 'test_fixture', kind: 'os_local_owner', authenticated: true, permissions: ['memory:approve'] },
       `mem-${computeSimpleHash(norm)}`,
       1,
       computeSimpleHash(`${norm}:${expectedAns}`)

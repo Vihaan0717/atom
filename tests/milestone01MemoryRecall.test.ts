@@ -18,6 +18,13 @@ import { LocalFileMemoryRepository, getDefaultLocalMemoryPath } from '../src/nod
 import { LocalActionRunner, type AppLauncher } from '../src/core/localActionRunner';
 import { MockBrowserAutomationAdapter } from '../src/core/browserAutomation';
 
+const OWNER_PRINCIPAL = {
+  id: 'owner',
+  kind: 'os_local_owner' as const,
+  authenticated: true,
+  permissions: ['memory:approve'],
+};
+
 describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)', () => {
   describe('1. Safe Arithmetic Evaluator (diverse & adversarial cases)', () => {
     const validCases: Array<[string, number]> = [
@@ -105,7 +112,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
       const mem = new MemoryFirstRecall(new InMemoryRecallRepository(), authority);
       const norm = normalizeQuery('bse sensex close');
       const token = await authority.issueScopedToken(
-        'owner',
+        OWNER_PRINCIPAL,
         `mem-${computeSimpleHash(norm)}`,
         1,
         computeSimpleHash(`${norm}:80000`)
@@ -127,9 +134,9 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
       const mem = new MemoryFirstRecall(repo, authority);
       const norm = normalizeQuery('owner');
       const id = `mem-${computeSimpleHash(norm)}`;
-      const t1 = await authority.issueScopedToken('owner', id, 1, computeSimpleHash(`${norm}:V1`));
+      const t1 = await authority.issueScopedToken(OWNER_PRINCIPAL, id, 1, computeSimpleHash(`${norm}:V1`));
       await mem.storeVerified({ query: 'owner', answer: 'V1', approvalToken: t1 });
-      const t2 = await authority.issueScopedToken('owner', id, 2, computeSimpleHash(`${norm}:V2`));
+      const t2 = await authority.issueScopedToken(OWNER_PRINCIPAL, id, 2, computeSimpleHash(`${norm}:V2`));
       const v2 = await mem.storeVerified({ query: 'owner', answer: 'V2', approvalToken: t2 });
       expect(v2?.version).toBe(2);
       expect(v2?.history?.length).toBe(2);
@@ -162,7 +169,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
       ).toBeNull();
 
       const token = await authority.issueScopedToken(
-        'owner',
+        OWNER_PRINCIPAL,
         candidate!.id,
         candidate!.version,
         candidate!.contentHash
@@ -175,7 +182,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
 
       // Superseding requires a valid scoped token too
       const revokeToken = await authority.issueScopedToken(
-        'owner',
+        OWNER_PRINCIPAL,
         approved!.id,
         approved!.version,
         approved!.contentHash
@@ -207,7 +214,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
         const mem1 = new MemoryFirstRecall(repo1, authority);
         const norm = normalizeQuery('What is Atom?');
         const token = await authority.issueScopedToken(
-          'owner',
+          OWNER_PRINCIPAL,
           `mem-${computeSimpleHash(norm)}`,
           1,
           computeSimpleHash(`${norm}:Cloud-first personal AI OS`)
@@ -259,7 +266,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
         for (let i = 1; i <= 5; i++) {
           const norm = normalizeQuery(`k${i}`);
           const token = await authority.issueScopedToken(
-            'owner',
+            OWNER_PRINCIPAL,
             `mem-${computeSimpleHash(norm)}`,
             1,
             computeSimpleHash(`${norm}:v${i}`)
@@ -365,7 +372,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
         const mem = new MemoryFirstRecall(repo, authority);
         const norm = normalizeQuery('What is my project name?');
         const token = await authority.issueScopedToken(
-          'owner',
+          OWNER_PRINCIPAL,
           `mem-${computeSimpleHash(norm)}`,
           1,
           computeSimpleHash(`${norm}:AEGIS 3.0 / Atom`)
@@ -421,7 +428,7 @@ import { MemoryApprovalAuthority, MemoryFirstRecall, computeSimpleHash, normaliz
   const authority = new MemoryApprovalAuthority('proc-secret-key-1234');
   const mem = new MemoryFirstRecall(new LocalFileMemoryRepository(${JSON.stringify(filePath)}, 50, 'proc-secret-key-1234'), authority);
   const norm = normalizeQuery('child proc key');
-  const token = await authority.issueScopedToken('owner', \`mem-\${computeSimpleHash(norm)}\`, 1, computeSimpleHash(\`\${norm}:persisted across pid\`));
+  const token = await authority.issueScopedToken({ id: 'owner', kind: 'os_local_owner', authenticated: true, permissions: ['memory:approve'] }, \`mem-\${computeSimpleHash(norm)}\`, 1, computeSimpleHash(\`\${norm}:persisted across pid\`));
   await mem.storeVerified({ query: 'child proc key', answer: 'persisted across pid', approvalToken: token });
 })();`,
           'utf8'
@@ -455,18 +462,19 @@ import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
     it('enforces LocalKeyProvider DPAPI lifecycle and OwnerPrincipal authorization', () => {
       const dir = mkdtempSync(join(tmpdir(), 'atom-dpapi-'));
       const keyPath = join(dir, 'memory.key.dpapi');
+      const dbPath = join(dir, 'memory.json');
       try {
         const provider = new LocalKeyProvider(keyPath);
-        expect(() => provider.getOrCreateKey(false)).toThrow(/missing/i);
+        expect(() => provider.loadExistingKey()).toThrow(/missing/i);
 
-        const k1 = provider.getOrCreateKey(true);
-        const k2 = provider.getOrCreateKey(false);
+        const k1 = provider.getOrCreateKeyForDatabase(dbPath);
+        const k2 = provider.loadExistingKey();
         expect(k1.length).toBeGreaterThanOrEqual(64);
         expect(k2).toBe(k1);
 
         // Corrupted key fails closed
         writeFileSync(keyPath, 'not-valid-dpapi-ciphertext', 'utf8');
-        expect(() => provider.getOrCreateKey(false)).toThrow(/DPAPI unprotect failed/i);
+        expect(() => provider.loadExistingKey()).toThrow(/DPAPI unprotect failed/i);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -511,7 +519,7 @@ import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
         for (let i = 1; i <= 100; i++) {
           const norm = normalizeQuery(`fact ${i}`);
           const token = await authority1.issueScopedToken(
-            'owner',
+            OWNER_PRINCIPAL,
             `mem-${computeSimpleHash(norm)}`,
             1,
             computeSimpleHash(`${norm}:value ${i}`)
@@ -523,14 +531,14 @@ import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
           });
         }
         expect(repo1.count()).toBe(100);
+        const originalBytes = readFileSync(dbPath, 'utf8');
 
-        // Delete protected key and simulate restart: must FAIL CLOSED and preserve all 100 records
+        // Delete protected key and simulate restart: must FAIL CLOSED and preserve all 100 records byte-for-byte
         unlinkSync(keyPath);
         expect(() => new LocalKeyProvider(keyPath).getOrCreateKeyForDatabase(dbPath)).toThrow(
           /refusing to regenerate key/i
         );
-        const rawDisk = JSON.parse(readFileSync(dbPath, 'utf8')) as unknown[];
-        expect(rawDisk.length).toBe(100);
+        expect(readFileSync(dbPath, 'utf8')).toBe(originalBytes);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -549,7 +557,7 @@ import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
 
         const norm = normalizeQuery('rotate test');
         const token = await authority1.issueScopedToken(
-          'owner',
+          OWNER_PRINCIPAL,
           `mem-${computeSimpleHash(norm)}`,
           1,
           computeSimpleHash(`${norm}:safe value`)
