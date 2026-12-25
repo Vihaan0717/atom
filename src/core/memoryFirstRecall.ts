@@ -364,6 +364,10 @@ export class MemoryFirstRecall {
     if (!normalizedKey) return null;
     const existing = await this.#repo.getByNormalizedKey(normalizedKey);
     if (!existing || existing.verificationStatus === 'superseded') return null;
+    if (existing.recordMac) {
+      const expectedMac = await this.#authority.computeMac(existing);
+      if (existing.recordMac !== expectedMac) return null;
+    }
     const valid = await this.#authority.verifyToken(
       token,
       existing.id,
@@ -401,6 +405,10 @@ export class MemoryFirstRecall {
     if (!normalizedKey) return null;
     const existing = await this.#repo.getByNormalizedKey(normalizedKey);
     if (!existing) return null;
+    if (existing.recordMac) {
+      const expectedMac = await this.#authority.computeMac(existing);
+      if (existing.recordMac !== expectedMac) return null;
+    }
     const valid = await this.#authority.verifyToken(
       token,
       existing.id,
@@ -499,6 +507,12 @@ export class MemoryFirstRecall {
         entry.verificationStatus === 'verified' &&
         entry.confidence >= minConfidence
       ) {
+        if (entry.recordMac) {
+          const expectedMac = await this.#authority.computeMac(entry);
+          if (entry.recordMac !== expectedMac) {
+            return { hit: false, source: 'none', confidence: 0, retrievalMethod: 'none' };
+          }
+        }
         return {
           hit: true,
           source: 'memory',

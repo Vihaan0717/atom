@@ -230,7 +230,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
 
         // Simulate process restart with a fresh repository instance
         const repo2 = new LocalFileMemoryRepository(filePath, 100, 'test-secret-key-1234');
-        const mem2 = new MemoryFirstRecall(repo2);
+        const mem2 = new MemoryFirstRecall(repo2, new MemoryApprovalAuthority('test-secret-key-1234'));
         const res = await mem2.recall('what is atom?');
         expect(res.hit).toBe(true);
         expect(res.source).toBe('memory');
@@ -436,9 +436,9 @@ import { MemoryApprovalAuthority, MemoryFirstRecall, computeSimpleHash, normaliz
         writeFileSync(
           readScript,
           `import { LocalFileMemoryRepository } from ${JSON.stringify(localMemUrl)};
-import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
+import { MemoryApprovalAuthority, MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
 (async () => {
-  const mem = new MemoryFirstRecall(new LocalFileMemoryRepository(${JSON.stringify(filePath)}, 50, 'proc-secret-key-1234'));
+  const mem = new MemoryFirstRecall(new LocalFileMemoryRepository(${JSON.stringify(filePath)}, 50, 'proc-secret-key-1234'), new MemoryApprovalAuthority('proc-secret-key-1234'));
   const r = await mem.recall('child proc key');
   console.log(JSON.stringify(r));
 })();`,

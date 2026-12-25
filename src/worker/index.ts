@@ -114,6 +114,7 @@ export interface Env {
   CF_ACCESS_AUD?: string;
   CF_ACCESS_OWNER_EMAIL?: string;
   CF_ACCESS_TEAM_DOMAIN?: string;
+  MEMORY_APPROVAL_SECRET?: string;
   AEGIS_DAILY_TOKEN_BUDGET?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
@@ -1305,7 +1306,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   }
 
   if (path.startsWith('/api/memory/recall') && (request.method === 'POST' || request.method === 'GET')) {
-    const approvalSecret = (env as unknown as Record<string, string | undefined>).MEMORY_APPROVAL_SECRET;
+    const approvalSecret = env.MEMORY_APPROVAL_SECRET;
     if (!approvalSecret || approvalSecret.length < 16) {
       return json({ error: 'MEMORY_APPROVAL_SECRET is not configured; failing closed.' }, 503);
     }
@@ -1325,7 +1326,16 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
         confidence?: number;
         evidenceRefs?: string[];
       };
-      if (!body.query || !body.answer || body.query.length > 512 || body.answer.length > 4096) {
+      if (
+        typeof body.query !== 'string' ||
+        typeof body.answer !== 'string' ||
+        !body.query.trim() ||
+        !body.answer.trim() ||
+        body.query.length > 512 ||
+        body.answer.length > 4096 ||
+        (body.confidence !== undefined &&
+          (typeof body.confidence !== 'number' || !Number.isFinite(body.confidence)))
+      ) {
         return json({ error: 'Valid query (<=512) and answer (<=4096) are required.' }, 400);
       }
       const record = await workerMemoryRecall.storeCandidate({

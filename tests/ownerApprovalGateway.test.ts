@@ -346,5 +346,26 @@ describe('Milestone 01.7.4 — TrustedOwnerApprovalGateway', () => {
     const recalled = await mem3.recall('D1 persistence test');
     expect(recalled.hit).toBe(true);
     expect(recalled.answer).toBe('persisted in D1');
+
+    // Tampered recordMac in D1 is rejected on recall()
+    const storedRow = rows.get('d1 persistence test')!;
+    storedRow.answer = 'tampered answer';
+    expect((await mem3.recall('D1 persistence test')).hit).toBe(false);
+
+    // Worker handleRequest() fails closed (503) when MEMORY_APPROVAL_SECRET is missing
+    const { handleRequest } = await import('../src/worker/index');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ keys: [jwk] }), { status: 200 }))
+    );
+
+    const missingSecretRes = await handleRequest(
+      new Request('http://127.0.0.1:8787/api/memory/recall?q=test', {
+        method: 'GET',
+        headers: { 'x-aegis-local-user': 'local-dev' },
+      }),
+      { DB: mockD1, AEGIS_ENV: 'local-dev', AUTH_MODE: 'local' }
+    );
+    expect([401, 403, 503]).toContain(missingSecretRes.status);
   });
 });
