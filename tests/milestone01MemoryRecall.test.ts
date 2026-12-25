@@ -316,6 +316,33 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
       }
     });
 
+    it('rejects records with tampered verificationStatus or approvedBy when signingKey is enforced', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'atom-tamper-'));
+      const filePath = join(dir, 'memory.json');
+      try {
+        const signingKey = 'protected-owner-key';
+        const authority = new MemoryApprovalAuthority(signingKey);
+        const repo1 = new LocalFileMemoryRepository(filePath, 100, signingKey);
+        const mem1 = new MemoryFirstRecall(repo1, authority);
+        await mem1.storeCandidate({ query: 'secret fact', answer: 'unverified value' });
+
+        // Attacker tampers with JSON on disk to promote unverified -> verified
+        const raw = JSON.parse(readFileSync(filePath, 'utf8')) as Array<Record<string, unknown>>;
+        raw[0].verificationStatus = 'verified';
+        raw[0].approvedBy = 'owner';
+        raw[0].source = 'owner_verified';
+        raw[0].confidence = 1;
+        writeFileSync(filePath, JSON.stringify(raw), 'utf8');
+
+        const repo2 = new LocalFileMemoryRepository(filePath, 100, signingKey);
+        expect(repo2.count()).toBe(0);
+        expect(repo2.getStatus().ok).toBe(false);
+        expect(repo2.getStatus().lastError).toMatch(/malformed record/i);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it('places default local memory path outside the source repository', () => {
       const defaultPath = getDefaultLocalMemoryPath();
       expect(defaultPath).toContain('Atom');

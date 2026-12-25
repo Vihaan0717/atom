@@ -37,6 +37,7 @@ export interface VerifiedMemoryRecord {
   contentHash: string;
   supersededBy?: string;
   history?: VerificationHistoryEvent[];
+  recordMac?: string;
 }
 
 export interface RecallResult {
@@ -206,6 +207,25 @@ async function hmacSha256Hex(secret: string, message: string): Promise<string> {
     .join('');
 }
 
+export async function computeRecordMac(
+  signingKey: string,
+  r: Pick<
+    VerifiedMemoryRecord,
+    | 'id'
+    | 'normalizedKey'
+    | 'answer'
+    | 'verificationStatus'
+    | 'approvedBy'
+    | 'confidence'
+    | 'source'
+    | 'version'
+    | 'history'
+  >
+): Promise<string> {
+  const payload = `${r.id}|${r.normalizedKey}|${r.answer}|${r.verificationStatus}|${r.approvedBy ?? ''}|${r.confidence}|${r.source}|${r.version}|${JSON.stringify(r.history ?? [])}`;
+  return hmacSha256Hex(signingKey, payload);
+}
+
 /**
  * Trusted approval authority. Held only by owner/SecurityGateway bootstrap,
  * NEVER exposed on MemoryFirstRecall or as an AI tool.
@@ -215,6 +235,10 @@ export class MemoryApprovalAuthority {
 
   constructor(secret = `aegis-owner-${crypto.randomUUID()}`) {
     this.secret = secret;
+  }
+
+  getSigningKey(): string {
+    return this.secret;
   }
 
   async issueScopedToken(
@@ -294,6 +318,7 @@ export class MemoryFirstRecall {
       contentHash: computeSimpleHash(`${normalizedKey}:${params.answer}`),
       history,
     };
+    record.recordMac = await computeRecordMac(this.authority.getSigningKey(), record);
     await this.repo.upsert(record);
     return record;
   }
@@ -333,6 +358,7 @@ export class MemoryFirstRecall {
         { version, status: 'verified', timestamp: now, actor: token.approver, note: 'approved' },
       ],
     };
+    updated.recordMac = await computeRecordMac(this.authority.getSigningKey(), updated);
     await this.repo.upsert(updated);
     return updated;
   }
@@ -367,6 +393,7 @@ export class MemoryFirstRecall {
         { version, status: 'superseded', timestamp: now, actor: token.approver, note: 'superseded' },
       ],
     };
+    updated.recordMac = await computeRecordMac(this.authority.getSigningKey(), updated);
     await this.repo.upsert(updated);
     return updated;
   }
@@ -429,6 +456,7 @@ export class MemoryFirstRecall {
         { version, status, timestamp: now, actor: approver ?? 'unverified_caller' },
       ],
     };
+    record.recordMac = await computeRecordMac(this.authority.getSigningKey(), record);
     await this.repo.upsert(record);
     return record;
   }

@@ -3,6 +3,7 @@
  * runtime. Kept separate from Cloudflare Worker bundles.
  */
 
+import { createHmac } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -25,7 +26,12 @@ export function getDefaultLocalMemoryPath(): string {
   return join(base, 'Atom', 'memory.json');
 }
 
-function isValidMemoryRecord(rec: unknown): rec is VerifiedMemoryRecord {
+function computeSyncRecordMac(signingKey: string, r: VerifiedMemoryRecord): string {
+  const payload = `${r.id}|${r.normalizedKey}|${r.answer}|${r.verificationStatus}|${r.approvedBy ?? ''}|${r.confidence}|${r.source}|${r.version}|${JSON.stringify(r.history ?? [])}`;
+  return createHmac('sha256', signingKey).update(payload).digest('hex');
+}
+
+function isValidMemoryRecord(rec: unknown, signingKey?: string): rec is VerifiedMemoryRecord {
   if (!rec || typeof rec !== 'object') return false;
   const r = rec as Record<string, unknown>;
   const baseValid =
@@ -55,6 +61,12 @@ function isValidMemoryRecord(rec: unknown): rec is VerifiedMemoryRecord {
     if (typeof r.approvedBy !== 'string' || !r.approvedBy.trim()) return false;
     if (r.source === 'model_generated') return false;
   }
+  if (signingKey) {
+    const typed = r as unknown as VerifiedMemoryRecord;
+    if (typeof typed.recordMac !== 'string' || typed.recordMac !== computeSyncRecordMac(signingKey, typed)) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -64,7 +76,8 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
 
   constructor(
     private readonly filePath: string,
-    private readonly maxEntries = 5000
+    private readonly maxEntries = 5000,
+    private readonly signingKey?: string
   ) {
     if (!Number.isInteger(maxEntries) || maxEntries < 1) {
       throw new RangeError('maxEntries must be a positive integer.');
@@ -100,7 +113,7 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
       }
       let discarded = 0;
       for (const rec of parsed) {
-        if (isValidMemoryRecord(rec)) {
+        if (isValidMemoryRecord(rec, this.signingKey)) {
           this.records.delete(rec.normalizedKey);
           this.records.set(rec.normalizedKey, rec);
         } else {
@@ -153,7 +166,7 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
   }
 
   upsert(record: VerifiedMemoryRecord): void {
-    if (!isValidMemoryRecord(record)) {
+    if (!isValidMemoryRecord(record, this.signingKey)) {
       throw new Error('Invalid VerifiedMemoryRecord.');
     }
     this.records.delete(record.normalizedKey);
