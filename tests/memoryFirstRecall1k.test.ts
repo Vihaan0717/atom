@@ -26,10 +26,16 @@ describe('MemoryFirstRecall — 1,000+ Deterministic Accuracy Suite', () => {
     memoryCases.push([`What is fact #${i}?`, `WHAT IS FACT #${i}`, `Verified answer ${i}`]);
   }
 
-  it.each(memoryCases)('recalls normalized memory: %s', (storedQ, lookupQ, expectedAns) => {
+  it.each(memoryCases)('recalls normalized memory: %s', async (storedQ, lookupQ, expectedAns) => {
     const mem = new MemoryFirstRecall();
-    mem.remember(storedQ, expectedAns, 'general', 0.95);
-    const res = mem.recall(lookupQ);
+    await mem.storeVerified({
+      query: storedQ,
+      answer: expectedAns,
+      domain: 'general',
+      confidence: 0.95,
+      approvedBy: 'test_fixture',
+    });
+    const res = await mem.recall(lookupQ);
     expect(res.hit).toBe(true);
     expect(res.source).toBe('memory');
     expect(res.answer).toBe(expectedAns);

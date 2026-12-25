@@ -3,47 +3,131 @@
  * runtime. Kept separate from Cloudflare Worker bundles.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import type { MemoryRecallRepository, VerifiedMemoryRecord } from '../core/memoryFirstRecall';
+
+export interface LocalMemoryStoreStatus {
+  ok: boolean;
+  path: string;
+  count: number;
+  maxEntries: number;
+  lastError: string | null;
+}
+
+export function getDefaultLocalMemoryPath(): string {
+  const base = process.env.LOCALAPPDATA || homedir();
+  return join(base, 'Atom', 'memory.json');
+}
+
+function isValidMemoryRecord(rec: unknown): rec is VerifiedMemoryRecord {
+  if (!rec || typeof rec !== 'object') return false;
+  const r = rec as Record<string, unknown>;
+  return (
+    typeof r.id === 'string' &&
+    typeof r.originalQuery === 'string' &&
+    typeof r.normalizedKey === 'string' &&
+    r.normalizedKey.length > 0 &&
+    typeof r.answer === 'string' &&
+    typeof r.domain === 'string' &&
+    (r.verificationStatus === 'verified' ||
+      r.verificationStatus === 'unverified' ||
+      r.verificationStatus === 'superseded') &&
+    typeof r.confidence === 'number' &&
+    Number.isFinite(r.confidence) &&
+    typeof r.source === 'string' &&
+    Array.isArray(r.evidenceRefs) &&
+    typeof r.createdAt === 'string' &&
+    typeof r.updatedAt === 'string' &&
+    typeof r.version === 'number' &&
+    Number.isInteger(r.version) &&
+    r.version >= 1 &&
+    typeof r.contentHash === 'string'
+  );
+}
 
 export class LocalFileMemoryRepository implements MemoryRecallRepository {
   private records = new Map<string, VerifiedMemoryRecord>();
+  private lastError: string | null = null;
 
   constructor(
     private readonly filePath: string,
     private readonly maxEntries = 5000
   ) {
+    if (!Number.isInteger(maxEntries) || maxEntries < 1) {
+      throw new RangeError('maxEntries must be a positive integer.');
+    }
     this.loadFromDisk();
+  }
+
+  getStatus(): LocalMemoryStoreStatus {
+    return {
+      ok: this.lastError === null,
+      path: this.filePath,
+      count: this.records.size,
+      maxEntries: this.maxEntries,
+      lastError: this.lastError,
+    };
+  }
+
+  private enforceCapacity(): void {
+    while (this.records.size > this.maxEntries) {
+      const oldestKey = this.records.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.records.delete(oldestKey);
+    }
   }
 
   private loadFromDisk(): void {
     if (!existsSync(this.filePath)) return;
     try {
       const raw = readFileSync(this.filePath, 'utf8');
-      const parsed = JSON.parse(raw) as VerifiedMemoryRecord[];
-      if (Array.isArray(parsed)) {
-        for (const rec of parsed) {
-          if (rec && typeof rec.normalizedKey === 'string') {
-            this.records.set(rec.normalizedKey, rec);
-          }
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) {
+        throw new Error('Memory store root is not an array.');
+      }
+      for (const rec of parsed) {
+        if (isValidMemoryRecord(rec)) {
+          this.records.delete(rec.normalizedKey);
+          this.records.set(rec.normalizedKey, rec);
         }
       }
-    } catch {
-      // Corrupted file: start empty without crashing runtime
+      this.enforceCapacity();
+      this.lastError = null;
+    } catch (err) {
       this.records.clear();
+      this.lastError = err instanceof Error ? err.message : String(err);
+      // Preserve damaged file for inspection instead of silently destroying it
+      try {
+        const backupPath = `${this.filePath}.corrupt.${Date.now()}`;
+        renameSync(this.filePath, backupPath);
+      } catch {
+        // Ignore backup failure if file is locked
+      }
     }
   }
 
   private flushToDisk(): void {
-    const dir = dirname(this.filePath);
-    if (!existsSync(dir)) {
-      mkdirSync(dir, { recursive: true });
+    const tmpPath = `${this.filePath}.tmp.${process.pid}`;
+    try {
+      const dir = dirname(this.filePath);
+      if (!existsSync(dir)) {
+        mkdirSync(dir, { recursive: true });
+      }
+      const entries = Array.from(this.records.values());
+      writeFileSync(tmpPath, JSON.stringify(entries, null, 2), 'utf8');
+      renameSync(tmpPath, this.filePath);
+      this.lastError = null;
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      try {
+        if (existsSync(tmpPath)) unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw err;
     }
-    const entries = Array.from(this.records.values()).slice(-this.maxEntries);
-    const tmpPath = `${this.filePath}.tmp`;
-    writeFileSync(tmpPath, JSON.stringify(entries, null, 2), 'utf8');
-    renameSync(tmpPath, this.filePath);
   }
 
   getByNormalizedKey(normalizedKey: string): VerifiedMemoryRecord | null {
@@ -51,7 +135,12 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
   }
 
   upsert(record: VerifiedMemoryRecord): void {
+    if (!isValidMemoryRecord(record)) {
+      throw new Error('Invalid VerifiedMemoryRecord.');
+    }
+    this.records.delete(record.normalizedKey);
     this.records.set(record.normalizedKey, record);
+    this.enforceCapacity();
     this.flushToDisk();
   }
 

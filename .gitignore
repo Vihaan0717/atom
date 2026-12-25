@@ -15,3 +15,7 @@ tmp/
 artifacts/
 prototypes/*/node_modules/
 prototypes/*/dist/
+
+# Local Atom memory files
+.aegis-memory.json
+.aegis-memory.json.*

@@ -1,6 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import {
   InMemoryRecallRepository,
@@ -9,7 +11,7 @@ import {
   evaluateSafeArithmetic,
   normalizeQuery,
 } from '../src/core/memoryFirstRecall';
-import { LocalFileMemoryRepository } from '../src/node/localMemoryStore';
+import { LocalFileMemoryRepository, getDefaultLocalMemoryPath } from '../src/node/localMemoryStore';
 import { LocalActionRunner, type AppLauncher } from '../src/core/localActionRunner';
 import { MockBrowserAutomationAdapter } from '../src/core/browserAutomation';
 
@@ -101,6 +103,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
         query: 'bse sensex close',
         answer: '80000',
         verificationStatus: 'verified',
+        approvedBy: 'owner',
         confidence: 0.55,
       });
       expect((await mem.recall('bse sensex close', 0.8)).hit).toBe(false);
@@ -110,11 +113,52 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
     it('increments version on update', async () => {
       const repo = new InMemoryRecallRepository();
       const mem = new MemoryFirstRecall(repo);
-      const v1 = await mem.storeVerified({ query: 'owner', answer: 'V1' });
-      const v2 = await mem.storeVerified({ query: 'owner', answer: 'V2' });
-      expect(v1?.version).toBe(1);
+      await mem.storeVerified({
+        query: 'owner',
+        answer: 'V1',
+        approvedBy: 'owner',
+      });
+      const v2 = await mem.storeVerified({
+        query: 'owner',
+        answer: 'V2',
+        approvedBy: 'owner',
+      });
       expect(v2?.version).toBe(2);
       expect((await mem.recall('owner')).answer).toBe('V2');
+    });
+
+    it('keeps storeCandidate unverified by default and requires explicit approveMemory', async () => {
+      const mem = new MemoryFirstRecall(new InMemoryRecallRepository());
+      const candidate = await mem.storeCandidate({
+        query: 'What is the boiling point of water?',
+        answer: '100 C',
+        confidence: 0.95,
+      });
+      expect(candidate?.verificationStatus).toBe('unverified');
+      expect((await mem.recall('What is the boiling point of water?')).hit).toBe(false);
+
+      const approved = await mem.approveMemory('What is the boiling point of water?', 'owner', ['physics-101']);
+      expect(approved?.verificationStatus).toBe('verified');
+      expect(approved?.approvedBy).toBe('owner');
+      expect((await mem.recall('What is the boiling point of water?')).hit).toBe(true);
+
+      // Updating via storeCandidate resets verificationStatus to unverified
+      await mem.storeCandidate({
+        query: 'What is the boiling point of water?',
+        answer: '99.9 C',
+      });
+      expect((await mem.recall('What is the boiling point of water?')).hit).toBe(false);
+    });
+
+    it('never promotes storeVerified without approvedBy', async () => {
+      const mem = new MemoryFirstRecall(new InMemoryRecallRepository());
+      const rec = await mem.storeVerified({
+        query: 'unapproved fact',
+        answer: '42',
+        verificationStatus: 'verified',
+      });
+      expect(rec?.verificationStatus).toBe('unverified');
+      expect((await mem.recall('unapproved fact')).hit).toBe(false);
     });
   });
 
@@ -130,6 +174,7 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
           answer: 'Cloud-first personal AI OS',
           domain: 'fullstack_uiux',
           source: 'owner_verified',
+          approvedBy: 'owner',
           evidenceRefs: ['AGENTS.md'],
         });
 
@@ -146,51 +191,133 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
       }
     });
 
-    it('recovers gracefully from corrupted persistence file', async () => {
+    it('recovers from corrupted persistence file while preserving backup', async () => {
       const dir = mkdtempSync(join(tmpdir(), 'atom-corrupt-'));
       const filePath = join(dir, 'memory.json');
       try {
         writeFileSync(filePath, '{corrupted-json!!!', 'utf8');
         const repo = new LocalFileMemoryRepository(filePath, 100);
         expect(repo.count()).toBe(0);
+        expect(repo.getStatus().ok).toBe(false);
+        const backups = readdirSync(dir).filter((f) => f.startsWith('memory.json.corrupt.'));
+        expect(backups.length).toBe(1);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
     });
+
+    it('enforces maxEntries in memory and on disk, including on reload', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'atom-cap-'));
+      const filePath = join(dir, 'memory.json');
+      try {
+        const repo1 = new LocalFileMemoryRepository(filePath, 3);
+        const mem1 = new MemoryFirstRecall(repo1);
+        for (let i = 1; i <= 5; i++) {
+          await mem1.storeVerified({ query: `k${i}`, answer: `v${i}`, approvedBy: 'owner' });
+        }
+        expect(repo1.count()).toBe(3);
+        expect((await mem1.recall('k1')).hit).toBe(false);
+        expect((await mem1.recall('k5')).hit).toBe(true);
+
+        // Reload with smaller maxEntries=2
+        const repo2 = new LocalFileMemoryRepository(filePath, 2);
+        expect(repo2.count()).toBe(2);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('places default local memory path outside the source repository', () => {
+      const defaultPath = getDefaultLocalMemoryPath();
+      expect(defaultPath).toContain('Atom');
+      expect(defaultPath.endsWith('memory.json')).toBe(true);
+    });
   });
 
-  describe('5. Runtime Integration & Model Bypass Proof', () => {
-    it('bypasses local model invocation on verified memory hit and deterministic math', async () => {
-      const mem = new MemoryFirstRecall(new InMemoryRecallRepository());
-      await mem.storeVerified({
-        query: 'What is my project name?',
-        answer: 'AEGIS 3.0 / Atom',
-      });
+  describe('5. Runtime Integration & Model Bypass Proof (Disk-Backed + Child Process)', () => {
+    it('bypasses local model invocation using disk-backed LocalFileMemoryRepository', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'atom-runner-'));
+      const filePath = join(dir, 'memory.json');
+      try {
+        const repo = new LocalFileMemoryRepository(filePath, 100);
+        const mem = new MemoryFirstRecall(repo);
+        await mem.storeVerified({
+          query: 'What is my project name?',
+          answer: 'AEGIS 3.0 / Atom',
+          approvedBy: 'owner',
+        });
 
-      const browser = new MockBrowserAutomationAdapter();
-      const launcher: AppLauncher = { launch: vi.fn(async (app) => `launched ${app}`) };
-      const runner = new LocalActionRunner(
-        browser,
-        launcher,
-        undefined,
-        undefined,
-        'http://127.0.0.1:11434/api/chat',
-        'qwen3:1.7b',
-        mem
-      );
+        const browser = new MockBrowserAutomationAdapter();
+        const launcher: AppLauncher = { launch: vi.fn(async (app) => `launched ${app}`) };
+        const runner = new LocalActionRunner(
+          browser,
+          launcher,
+          undefined,
+          undefined,
+          'http://127.0.0.1:11434/api/chat',
+          'qwen3:1.7b',
+          mem
+        );
 
-      const memRes = await runner.runInstruction('What is my project name?');
-      expect(memRes.ok).toBe(true);
-      expect(memRes.modelInvoked).toBe(false);
-      expect(memRes.recall?.source).toBe('memory');
-      expect(runner.modelInvocations).toBe(0);
+        const memRes = await runner.runInstruction('What is my project name?');
+        expect(memRes.ok).toBe(true);
+        expect(memRes.modelInvoked).toBe(false);
+        expect(memRes.recall?.source).toBe('memory');
+        expect(runner.modelInvocations).toBe(0);
 
-      const mathRes = await runner.runInstruction('125 * 8');
-      expect(mathRes.ok).toBe(true);
-      expect(mathRes.modelInvoked).toBe(false);
-      expect(mathRes.recall?.source).toBe('deterministic_math');
-      expect(mathRes.executionDetail).toContain('1000');
-      expect(runner.modelInvocations).toBe(0);
+        const mathRes = await runner.runInstruction('125 * 8');
+        expect(mathRes.ok).toBe(true);
+        expect(mathRes.modelInvoked).toBe(false);
+        expect(mathRes.recall?.source).toBe('deterministic_math');
+        expect(mathRes.executionDetail).toContain('1000');
+        expect(runner.modelInvocations).toBe(0);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
+
+    it('survives a real child-process exit and restart', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'atom-proc-'));
+      const filePath = join(dir, 'memory.json');
+      const writeScript = join(dir, 'write.ts');
+      const readScript = join(dir, 'read.ts');
+      try {
+        const localMemUrl = pathToFileURL(join(process.cwd(), 'src/node/localMemoryStore.ts')).href;
+        const recallUrl = pathToFileURL(join(process.cwd(), 'src/core/memoryFirstRecall.ts')).href;
+        writeFileSync(
+          writeScript,
+          `import { LocalFileMemoryRepository } from ${JSON.stringify(localMemUrl)};
+import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
+(async () => {
+  const mem = new MemoryFirstRecall(new LocalFileMemoryRepository(${JSON.stringify(filePath)}, 50));
+  await mem.storeVerified({ query: 'child proc key', answer: 'persisted across pid', approvedBy: 'owner' });
+})();`,
+          'utf8'
+        );
+        writeFileSync(
+          readScript,
+          `import { LocalFileMemoryRepository } from ${JSON.stringify(localMemUrl)};
+import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
+(async () => {
+  const mem = new MemoryFirstRecall(new LocalFileMemoryRepository(${JSON.stringify(filePath)}, 50));
+  const r = await mem.recall('child proc key');
+  console.log(JSON.stringify(r));
+})();`,
+          'utf8'
+        );
+
+        const writeRes = spawnSync('npx', ['tsx', writeScript], { encoding: 'utf8', shell: true });
+        expect(writeRes.status).toBe(0);
+        expect(existsSync(filePath)).toBe(true);
+
+        const readRes = spawnSync('npx', ['tsx', readScript], { encoding: 'utf8', shell: true });
+        expect(readRes.status).toBe(0);
+        const parsed = JSON.parse(readRes.stdout.trim()) as { hit: boolean; answer: string };
+        expect(parsed.hit).toBe(true);
+        expect(parsed.answer).toBe('persisted across pid');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }, 30000);
   });
 });

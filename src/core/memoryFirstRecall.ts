@@ -2,8 +2,12 @@
  * MemoryFirstRecall — Durable, policy-governed memory-first recall + safe deterministic
  * arithmetic evaluator (no eval()).
  *
- * Ensures Atom recalls verified answers before invoking any LLM, keeps unverified
- * records separate from trusted knowledge, and computes deterministic math safely.
+ * Verification governance:
+ * - Newly discovered or model-generated memories are `unverified` by default.
+ * - Only explicit `approveMemory()` (with an explicit approver) or `storeVerified()`
+ *   with `approvedBy` can mark a record `verified`.
+ * - Updating an existing record via `storeCandidate()` resets status to `unverified`.
+ * - `superseded` and `unverified` records are never returned as verified hits.
  */
 
 export type VerificationStatus = 'verified' | 'unverified' | 'superseded';
@@ -18,6 +22,7 @@ export interface VerifiedMemoryRecord {
   confidence: number;
   source: string;
   evidenceRefs: string[];
+  approvedBy?: string;
   createdAt: string;
   updatedAt: string;
   version: number;
@@ -172,14 +177,17 @@ export class InMemoryRecallRepository implements MemoryRecallRepository {
 export class MemoryFirstRecall {
   constructor(private readonly repo: MemoryRecallRepository = new InMemoryRecallRepository()) {}
 
-  async storeVerified(params: {
+  /**
+   * Store a newly discovered or model-generated candidate memory.
+   * Always starts as `unverified` (and resets existing verified records to `unverified` on update).
+   */
+  async storeCandidate(params: {
     query: string;
     answer: string;
     domain?: string;
     confidence?: number;
     source?: string;
     evidenceRefs?: string[];
-    verificationStatus?: VerificationStatus;
   }): Promise<VerifiedMemoryRecord | null> {
     const normalizedKey = normalizeQuery(params.query);
     if (!normalizedKey) return null;
@@ -192,10 +200,103 @@ export class MemoryFirstRecall {
       normalizedKey,
       answer: params.answer,
       domain: params.domain ?? 'general',
-      verificationStatus: params.verificationStatus ?? 'verified',
-      confidence: Math.max(0, Math.min(1, params.confidence ?? 1.0)),
-      source: params.source ?? 'owner_verified',
+      verificationStatus: 'unverified',
+      confidence: Math.max(0, Math.min(1, params.confidence ?? 0.5)),
+      source: params.source ?? 'model_generated',
       evidenceRefs: params.evidenceRefs ?? [],
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      version: (existing?.version ?? 0) + 1,
+      contentHash: computeSimpleHash(`${normalizedKey}:${params.answer}`),
+    };
+    await this.repo.upsert(record);
+    return record;
+  }
+
+  /**
+   * Explicitly approve an existing memory record with an approver identity and optional evidence.
+   */
+  async approveMemory(
+    query: string,
+    approvedBy: string,
+    evidenceRefs: string[] = []
+  ): Promise<VerifiedMemoryRecord | null> {
+    const approver = approvedBy.trim();
+    if (!approver) return null;
+    const normalizedKey = normalizeQuery(query);
+    if (!normalizedKey) return null;
+    const existing = await this.repo.getByNormalizedKey(normalizedKey);
+    if (!existing || existing.verificationStatus === 'superseded') return null;
+
+    const updated: VerifiedMemoryRecord = {
+      ...existing,
+      verificationStatus: 'verified',
+      approvedBy: approver,
+      evidenceRefs: evidenceRefs.length > 0 ? evidenceRefs : existing.evidenceRefs,
+      updatedAt: new Date().toISOString(),
+      version: existing.version + 1,
+    };
+    await this.repo.upsert(updated);
+    return updated;
+  }
+
+  async supersedeMemory(query: string, supersededBy: string): Promise<VerifiedMemoryRecord | null> {
+    const normalizedKey = normalizeQuery(query);
+    if (!normalizedKey) return null;
+    const existing = await this.repo.getByNormalizedKey(normalizedKey);
+    if (!existing) return null;
+
+    const updated: VerifiedMemoryRecord = {
+      ...existing,
+      verificationStatus: 'superseded',
+      supersededBy,
+      updatedAt: new Date().toISOString(),
+      version: existing.version + 1,
+    };
+    await this.repo.upsert(updated);
+    return updated;
+  }
+
+  /**
+   * Store a record with explicit governance: only becomes `verified` if `approvedBy` is provided
+   * and `verificationStatus` is not explicitly `'unverified'` or `'superseded'`.
+   */
+  async storeVerified(params: {
+    query: string;
+    answer: string;
+    domain?: string;
+    confidence?: number;
+    source?: string;
+    evidenceRefs?: string[];
+    approvedBy?: string;
+    verificationStatus?: VerificationStatus;
+  }): Promise<VerifiedMemoryRecord | null> {
+    const normalizedKey = normalizeQuery(params.query);
+    if (!normalizedKey) return null;
+
+    const existing = await this.repo.getByNormalizedKey(normalizedKey);
+    const now = new Date().toISOString();
+    const approver = params.approvedBy?.trim();
+    const status: VerificationStatus =
+      params.verificationStatus === 'superseded'
+        ? 'superseded'
+        : params.verificationStatus === 'unverified'
+          ? 'unverified'
+          : approver
+            ? 'verified'
+            : 'unverified';
+
+    const record: VerifiedMemoryRecord = {
+      id: existing?.id ?? `mem-${computeSimpleHash(normalizedKey)}`,
+      originalQuery: params.query,
+      normalizedKey,
+      answer: params.answer,
+      domain: params.domain ?? 'general',
+      verificationStatus: status,
+      confidence: Math.max(0, Math.min(1, params.confidence ?? (status === 'verified' ? 1.0 : 0.5))),
+      source: params.source ?? (approver ? 'owner_verified' : 'unverified_input'),
+      evidenceRefs: params.evidenceRefs ?? [],
+      ...(approver ? { approvedBy: approver } : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
       version: (existing?.version ?? 0) + 1,
