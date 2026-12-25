@@ -9,7 +9,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -54,16 +54,57 @@ function dpapiUnprotect(protectedText: string): string {
   return res.stdout.trim();
 }
 
+export interface RotationJournal {
+  stage: 'backup_created' | 'db_migrated' | 'key_activated';
+  backupPath: string;
+  protectedOldKey: string;
+  protectedNewKey: string;
+  startedAt: string;
+}
+
 export class LocalKeyProvider {
   constructor(private readonly keyPath: string = getDefaultKeyPath()) {}
 
+  private recoverIncompleteRotation(memoryFilePath: string): string | null {
+    const journalPath = `${memoryFilePath}.rotation-journal.json`;
+    if (!existsSync(journalPath)) return null;
+
+    const raw = readFileSync(journalPath, 'utf8');
+    const journal = JSON.parse(raw) as RotationJournal;
+    if (journal.stage === 'backup_created') {
+      // Roll back to pre-rotation backup and old key
+      if (existsSync(journal.backupPath)) {
+        const bak = readFileSync(journal.backupPath, 'utf8');
+        writeFileSync(memoryFilePath, bak, 'utf8');
+      }
+      const oldKey = dpapiUnprotect(journal.protectedOldKey);
+      unlinkSync(journalPath);
+      return oldKey;
+    }
+    if (journal.stage === 'db_migrated') {
+      // Complete key activation
+      const newKey = dpapiUnprotect(journal.protectedNewKey);
+      this.writeProtectedKey(newKey);
+      unlinkSync(journalPath);
+      return newKey;
+    }
+    // stage === 'key_activated'
+    unlinkSync(journalPath);
+    return dpapiUnprotect(journal.protectedNewKey);
+  }
+
   /**
    * Safe production initialization:
+   * - Recovers any incomplete rotation journal first.
    * - If key exists: decrypt and return it (fail closed if corrupted).
    * - If key is missing AND `memoryFilePath` already exists: FAIL CLOSED to prevent data loss.
    * - Only generate a new key on initial installation when neither key nor database exists.
    */
   getOrCreateKeyForDatabase(memoryFilePath: string): string {
+    const recovered = this.recoverIncompleteRotation(memoryFilePath);
+    if (recovered !== null) {
+      return recovered;
+    }
     if (existsSync(this.keyPath)) {
       return this.getOrCreateKey(false);
     }
@@ -101,18 +142,13 @@ export class LocalKeyProvider {
     return newKey;
   }
 
-  rotateKey(): string {
-    const newKey = randomBytes(32).toString('hex');
-    this.writeProtectedKey(newKey);
-    return newKey;
-  }
-
   /**
-   * Transactional key rotation:
+   * Transactional, crash-recoverable key rotation:
    * 1. Decrypts old key (fails closed if missing/corrupted).
    * 2. Verifies all records in `memoryFilePath` with old key.
-   * 3. Re-signs all records with new key and verifies new MACs.
-   * 4. Writes backup of old database, atomically writes migrated database, then activates new key.
+   * 3. Re-signs all records with new key.
+   * 4. Writes backup + rotation journal (`backup_created`), atomically updates DB (`db_migrated`),
+   *    activates new key (`key_activated`), and removes journal.
    */
   rotateKeyAndMigrate(memoryFilePath: string): { migratedCount: number; backupPath: string | null } {
     const oldKey = this.getOrCreateKey(false);
@@ -168,11 +204,25 @@ export class LocalKeyProvider {
     const backupPath = `${memoryFilePath}.pre-rotate.${Date.now()}.bak`;
     writeFileSync(backupPath, raw, 'utf8');
 
+    const journalPath = `${memoryFilePath}.rotation-journal.json`;
+    const journal: RotationJournal = {
+      stage: 'backup_created',
+      backupPath,
+      protectedOldKey: dpapiProtect(oldKey),
+      protectedNewKey: dpapiProtect(newKey),
+      startedAt: new Date().toISOString(),
+    };
+    writeFileSync(journalPath, JSON.stringify(journal, null, 2), 'utf8');
+
     const tmpDb = `${memoryFilePath}.tmp.${process.pid}`;
     writeFileSync(tmpDb, JSON.stringify(migrated, null, 2), 'utf8');
     renameSync(tmpDb, memoryFilePath);
 
+    journal.stage = 'db_migrated';
+    writeFileSync(journalPath, JSON.stringify(journal, null, 2), 'utf8');
+
     this.writeProtectedKey(newKey);
+    unlinkSync(journalPath);
     return { migratedCount: migrated.length, backupPath };
   }
 

@@ -464,8 +464,9 @@ import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
         expect(k1.length).toBeGreaterThanOrEqual(64);
         expect(k2).toBe(k1);
 
-        const rotated = provider.rotateKey();
-        expect(rotated).not.toBe(k1);
+        // Corrupted key fails closed
+        writeFileSync(keyPath, 'not-valid-dpapi-ciphertext', 'utf8');
+        expect(() => provider.getOrCreateKey(false)).toThrow(/DPAPI unprotect failed/i);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -566,6 +567,13 @@ import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
         const res = await mem2.recall('rotate test');
         expect(res.hit).toBe(true);
         expect(res.answer).toBe('safe value');
+
+        // Wrong signing key must fail closed and leave memory.json untouched
+        const beforeWrong = readFileSync(dbPath, 'utf8');
+        const wrongRepo = new LocalFileMemoryRepository(dbPath, 50, 'wrong-key-99999999');
+        expect(wrongRepo.count()).toBe(0);
+        expect(wrongRepo.getStatus().ok).toBe(false);
+        expect(readFileSync(dbPath, 'utf8')).toBe(beforeWrong);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
