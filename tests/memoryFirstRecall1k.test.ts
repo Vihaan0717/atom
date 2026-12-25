@@ -27,8 +27,18 @@ describe('MemoryFirstRecall — 1,000+ Deterministic Accuracy Suite', () => {
   }
 
   it.each(memoryCases)('recalls normalized memory: %s', async (storedQ, lookupQ, expectedAns) => {
-    const mem = new MemoryFirstRecall();
-    const token = mem.getAuthority().issueToken('test_fixture');
+    const { MemoryApprovalAuthority, computeSimpleHash, normalizeQuery } = await import(
+      '../src/core/memoryFirstRecall'
+    );
+    const authority = new MemoryApprovalAuthority('test-secret');
+    const mem = new MemoryFirstRecall(undefined, authority);
+    const norm = normalizeQuery(storedQ);
+    const token = await authority.issueScopedToken(
+      'test_fixture',
+      `mem-${computeSimpleHash(norm)}`,
+      1,
+      computeSimpleHash(`${norm}:${expectedAns}`)
+    );
     await mem.storeVerified({
       query: storedQ,
       answer: expectedAns,

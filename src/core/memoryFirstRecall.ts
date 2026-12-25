@@ -185,31 +185,68 @@ export class InMemoryRecallRepository implements MemoryRecallRepository {
 
 export interface MemoryApprovalToken {
   readonly approver: string;
+  readonly recordId: string;
+  readonly version: number;
+  readonly contentHash: string;
   readonly signature: string;
 }
 
+async function hmacSha256Hex(secret: string, message: string): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message));
+  return Array.from(new Uint8Array(sig))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
 /**
- * Trusted approval authority. Never expose this as an AI tool.
+ * Trusted approval authority. Held only by owner/SecurityGateway bootstrap,
+ * NEVER exposed on MemoryFirstRecall or as an AI tool.
  */
 export class MemoryApprovalAuthority {
   private readonly secret: string;
 
-  constructor(secret = `aegis-owner-${Date.now()}-${Math.random()}`) {
+  constructor(secret = `aegis-owner-${crypto.randomUUID()}`) {
     this.secret = secret;
   }
 
-  issueToken(approver: string): MemoryApprovalToken {
+  async issueScopedToken(
+    approver: string,
+    recordId: string,
+    version: number,
+    contentHash: string
+  ): Promise<MemoryApprovalToken> {
     const clean = approver.trim();
     if (!clean) throw new Error('Approver identity cannot be empty.');
-    return {
-      approver: clean,
-      signature: computeSimpleHash(`${this.secret}:${clean}`),
-    };
+    const payload = `${clean}|${recordId}|${version}|${contentHash}`;
+    const signature = await hmacSha256Hex(this.secret, payload);
+    return { approver: clean, recordId, version, contentHash, signature };
   }
 
-  verifyToken(token: MemoryApprovalToken | undefined): boolean {
+  async verifyToken(
+    token: MemoryApprovalToken | undefined,
+    expectedRecordId: string,
+    expectedVersion: number,
+    expectedContentHash: string
+  ): Promise<boolean> {
     if (!token || !token.approver.trim()) return false;
-    return token.signature === computeSimpleHash(`${this.secret}:${token.approver.trim()}`);
+    if (
+      token.recordId !== expectedRecordId ||
+      token.version !== expectedVersion ||
+      token.contentHash !== expectedContentHash
+    ) {
+      return false;
+    }
+    const payload = `${token.approver.trim()}|${expectedRecordId}|${expectedVersion}|${expectedContentHash}`;
+    const expectedSig = await hmacSha256Hex(this.secret, payload);
+    return token.signature === expectedSig;
   }
 }
 
@@ -218,10 +255,6 @@ export class MemoryFirstRecall {
     private readonly repo: MemoryRecallRepository = new InMemoryRecallRepository(),
     private readonly authority: MemoryApprovalAuthority = new MemoryApprovalAuthority()
   ) {}
-
-  getAuthority(): MemoryApprovalAuthority {
-    return this.authority;
-  }
 
   /**
    * Store a newly discovered or model-generated candidate memory.
@@ -266,18 +299,24 @@ export class MemoryFirstRecall {
   }
 
   /**
-   * Explicitly approve an existing memory record using a verified MemoryApprovalToken.
+   * Explicitly approve an existing memory record using a scope-bound MemoryApprovalToken.
    */
   async approveMemory(
     query: string,
     token: MemoryApprovalToken,
     evidenceRefs: string[] = []
   ): Promise<VerifiedMemoryRecord | null> {
-    if (!this.authority.verifyToken(token)) return null;
     const normalizedKey = normalizeQuery(query);
     if (!normalizedKey) return null;
     const existing = await this.repo.getByNormalizedKey(normalizedKey);
     if (!existing || existing.verificationStatus === 'superseded') return null;
+    const valid = await this.authority.verifyToken(
+      token,
+      existing.id,
+      existing.version,
+      existing.contentHash
+    );
+    if (!valid) return null;
 
     const now = new Date().toISOString();
     const version = existing.version + 1;
@@ -298,11 +337,22 @@ export class MemoryFirstRecall {
     return updated;
   }
 
-  async supersedeMemory(query: string, supersededBy: string): Promise<VerifiedMemoryRecord | null> {
+  async supersedeMemory(
+    query: string,
+    token: MemoryApprovalToken,
+    supersededBy: string
+  ): Promise<VerifiedMemoryRecord | null> {
     const normalizedKey = normalizeQuery(query);
     if (!normalizedKey) return null;
     const existing = await this.repo.getByNormalizedKey(normalizedKey);
     if (!existing) return null;
+    const valid = await this.authority.verifyToken(
+      token,
+      existing.id,
+      existing.version,
+      existing.contentHash
+    );
+    if (!valid) return null;
 
     const now = new Date().toISOString();
     const version = existing.version + 1;
@@ -314,7 +364,7 @@ export class MemoryFirstRecall {
       version,
       history: [
         ...(existing.history ?? []),
-        { version, status: 'superseded', timestamp: now, actor: supersededBy, note: 'superseded' },
+        { version, status: 'superseded', timestamp: now, actor: token.approver, note: 'superseded' },
       ],
     };
     await this.repo.upsert(updated);
@@ -323,7 +373,7 @@ export class MemoryFirstRecall {
 
   /**
    * Store a record with explicit governance: only becomes `verified` if a valid
-   * MemoryApprovalToken is provided.
+   * scope-bound MemoryApprovalToken is provided.
    */
   async storeVerified(params: {
     query: string;
@@ -340,7 +390,15 @@ export class MemoryFirstRecall {
 
     const existing = await this.repo.getByNormalizedKey(normalizedKey);
     const now = new Date().toISOString();
-    const tokenValid = this.authority.verifyToken(params.approvalToken);
+    const id = existing?.id ?? `mem-${computeSimpleHash(normalizedKey)}`;
+    const version = (existing?.version ?? 0) + 1;
+    const contentHash = computeSimpleHash(`${normalizedKey}:${params.answer}`);
+    const tokenValid = await this.authority.verifyToken(
+      params.approvalToken,
+      id,
+      version,
+      contentHash
+    );
     const status: VerificationStatus =
       params.verificationStatus === 'superseded'
         ? 'superseded'
@@ -350,10 +408,9 @@ export class MemoryFirstRecall {
             ? 'verified'
             : 'unverified';
     const approver = tokenValid ? params.approvalToken!.approver : undefined;
-    const version = (existing?.version ?? 0) + 1;
 
     const record: VerifiedMemoryRecord = {
-      id: existing?.id ?? `mem-${computeSimpleHash(normalizedKey)}`,
+      id,
       originalQuery: params.query,
       normalizedKey,
       answer: params.answer,
@@ -366,7 +423,7 @@ export class MemoryFirstRecall {
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
       version,
-      contentHash: computeSimpleHash(`${normalizedKey}:${params.answer}`),
+      contentHash,
       history: [
         ...(existing?.history ?? []),
         { version, status, timestamp: now, actor: approver ?? 'unverified_caller' },

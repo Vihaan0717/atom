@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import {
   InMemoryRecallRepository,
+  MemoryApprovalAuthority,
   MemoryFirstRecall,
   computeSimpleHash,
   evaluateSafeArithmetic,
@@ -98,8 +99,15 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
     });
 
     it('rejects low-confidence records below minConfidence', async () => {
-      const mem = new MemoryFirstRecall(new InMemoryRecallRepository());
-      const token = mem.getAuthority().issueToken('owner');
+      const authority = new MemoryApprovalAuthority('test-secret');
+      const mem = new MemoryFirstRecall(new InMemoryRecallRepository(), authority);
+      const norm = normalizeQuery('bse sensex close');
+      const token = await authority.issueScopedToken(
+        'owner',
+        `mem-${computeSimpleHash(norm)}`,
+        1,
+        computeSimpleHash(`${norm}:80000`)
+      );
       await mem.storeVerified({
         query: 'bse sensex close',
         answer: '80000',
@@ -112,26 +120,26 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
     });
 
     it('increments version on update and retains append-only history', async () => {
+      const authority = new MemoryApprovalAuthority('test-secret');
       const repo = new InMemoryRecallRepository();
-      const mem = new MemoryFirstRecall(repo);
-      const token = mem.getAuthority().issueToken('owner');
-      await mem.storeVerified({
-        query: 'owner',
-        answer: 'V1',
-        approvalToken: token,
-      });
-      const v2 = await mem.storeVerified({
-        query: 'owner',
-        answer: 'V2',
-        approvalToken: token,
-      });
+      const mem = new MemoryFirstRecall(repo, authority);
+      const norm = normalizeQuery('owner');
+      const id = `mem-${computeSimpleHash(norm)}`;
+      const t1 = await authority.issueScopedToken('owner', id, 1, computeSimpleHash(`${norm}:V1`));
+      await mem.storeVerified({ query: 'owner', answer: 'V1', approvalToken: t1 });
+      const t2 = await authority.issueScopedToken('owner', id, 2, computeSimpleHash(`${norm}:V2`));
+      const v2 = await mem.storeVerified({ query: 'owner', answer: 'V2', approvalToken: t2 });
       expect(v2?.version).toBe(2);
       expect(v2?.history?.length).toBe(2);
       expect((await mem.recall('owner')).answer).toBe('V2');
     });
 
-    it('keeps storeCandidate unverified by default and requires valid MemoryApprovalToken', async () => {
-      const mem = new MemoryFirstRecall(new InMemoryRecallRepository());
+    it('keeps storeCandidate unverified by default and requires valid scoped MemoryApprovalToken', async () => {
+      const authority = new MemoryApprovalAuthority('test-secret');
+      const mem = new MemoryFirstRecall(new InMemoryRecallRepository(), authority);
+      // Caller holding MemoryFirstRecall cannot access authority
+      expect((mem as unknown as Record<string, unknown>).getAuthority).toBeUndefined();
+
       const candidate = await mem.storeCandidate({
         query: 'What is the boiling point of water?',
         answer: '100 C',
@@ -142,21 +150,36 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
 
       // Forged token is rejected
       expect(
-        await mem.approveMemory('What is the boiling point of water?', { approver: 'owner', signature: 'forged' })
+        await mem.approveMemory('What is the boiling point of water?', {
+          approver: 'owner',
+          recordId: candidate!.id,
+          version: candidate!.version,
+          contentHash: candidate!.contentHash,
+          signature: 'forged',
+        })
       ).toBeNull();
 
-      const token = mem.getAuthority().issueToken('owner');
+      const token = await authority.issueScopedToken(
+        'owner',
+        candidate!.id,
+        candidate!.version,
+        candidate!.contentHash
+      );
       const approved = await mem.approveMemory('What is the boiling point of water?', token, ['physics-101']);
       expect(approved?.verificationStatus).toBe('verified');
       expect(approved?.approvedBy).toBe('owner');
       expect(approved?.history?.length).toBe(2);
       expect((await mem.recall('What is the boiling point of water?')).hit).toBe(true);
 
-      // Updating via storeCandidate resets verificationStatus to unverified
-      await mem.storeCandidate({
-        query: 'What is the boiling point of water?',
-        answer: '99.9 C',
-      });
+      // Superseding requires a valid scoped token too
+      const revokeToken = await authority.issueScopedToken(
+        'owner',
+        approved!.id,
+        approved!.version,
+        approved!.contentHash
+      );
+      const superseded = await mem.supersedeMemory('What is the boiling point of water?', revokeToken, 'owner');
+      expect(superseded?.verificationStatus).toBe('superseded');
       expect((await mem.recall('What is the boiling point of water?')).hit).toBe(false);
     });
 
@@ -177,14 +200,22 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
       const dir = mkdtempSync(join(tmpdir(), 'atom-mem-'));
       const filePath = join(dir, 'memory.json');
       try {
+        const authority = new MemoryApprovalAuthority('test-secret');
         const repo1 = new LocalFileMemoryRepository(filePath, 100);
-        const mem1 = new MemoryFirstRecall(repo1);
+        const mem1 = new MemoryFirstRecall(repo1, authority);
+        const norm = normalizeQuery('What is Atom?');
+        const token = await authority.issueScopedToken(
+          'owner',
+          `mem-${computeSimpleHash(norm)}`,
+          1,
+          computeSimpleHash(`${norm}:Cloud-first personal AI OS`)
+        );
         await mem1.storeVerified({
           query: 'What is Atom?',
           answer: 'Cloud-first personal AI OS',
           domain: 'fullstack_uiux',
           source: 'owner_verified',
-          approvalToken: mem1.getAuthority().issueToken('owner'),
+          approvalToken: token,
           evidenceRefs: ['AGENTS.md'],
         });
 
@@ -220,13 +251,21 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
       const dir = mkdtempSync(join(tmpdir(), 'atom-cap-'));
       const filePath = join(dir, 'memory.json');
       try {
+        const authority = new MemoryApprovalAuthority('test-secret');
         const repo1 = new LocalFileMemoryRepository(filePath, 3);
-        const mem1 = new MemoryFirstRecall(repo1);
+        const mem1 = new MemoryFirstRecall(repo1, authority);
         for (let i = 1; i <= 5; i++) {
+          const norm = normalizeQuery(`k${i}`);
+          const token = await authority.issueScopedToken(
+            'owner',
+            `mem-${computeSimpleHash(norm)}`,
+            1,
+            computeSimpleHash(`${norm}:v${i}`)
+          );
           await mem1.storeVerified({
             query: `k${i}`,
             answer: `v${i}`,
-            approvalToken: mem1.getAuthority().issueToken('owner'),
+            approvalToken: token,
           });
         }
         expect(repo1.count()).toBe(3);
@@ -289,12 +328,20 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
       const dir = mkdtempSync(join(tmpdir(), 'atom-runner-'));
       const filePath = join(dir, 'memory.json');
       try {
+        const authority = new MemoryApprovalAuthority('test-secret');
         const repo = new LocalFileMemoryRepository(filePath, 100);
-        const mem = new MemoryFirstRecall(repo);
+        const mem = new MemoryFirstRecall(repo, authority);
+        const norm = normalizeQuery('What is my project name?');
+        const token = await authority.issueScopedToken(
+          'owner',
+          `mem-${computeSimpleHash(norm)}`,
+          1,
+          computeSimpleHash(`${norm}:AEGIS 3.0 / Atom`)
+        );
         await mem.storeVerified({
           query: 'What is my project name?',
           answer: 'AEGIS 3.0 / Atom',
-          approvalToken: mem.getAuthority().issueToken('owner'),
+          approvalToken: token,
         });
 
         const browser = new MockBrowserAutomationAdapter();
@@ -337,14 +384,13 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
         writeFileSync(
           writeScript,
           `import { LocalFileMemoryRepository } from ${JSON.stringify(localMemUrl)};
-import { MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
+import { MemoryApprovalAuthority, MemoryFirstRecall, computeSimpleHash, normalizeQuery } from ${JSON.stringify(recallUrl)};
 (async () => {
-  const mem = new MemoryFirstRecall(new LocalFileMemoryRepository(${JSON.stringify(filePath)}, 50));
-  await mem.storeVerified({
-    query: 'child proc key',
-    answer: 'persisted across pid',
-    approvalToken: mem.getAuthority().issueToken('owner'),
-  });
+  const authority = new MemoryApprovalAuthority('proc-secret');
+  const mem = new MemoryFirstRecall(new LocalFileMemoryRepository(${JSON.stringify(filePath)}, 50), authority);
+  const norm = normalizeQuery('child proc key');
+  const token = await authority.issueScopedToken('owner', \`mem-\${computeSimpleHash(norm)}\`, 1, computeSimpleHash(\`\${norm}:persisted across pid\`));
+  await mem.storeVerified({ query: 'child proc key', answer: 'persisted across pid', approvalToken: token });
 })();`,
           'utf8'
         );
