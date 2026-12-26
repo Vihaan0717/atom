@@ -247,8 +247,8 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
       try {
         writeFileSync(filePath, '{corrupted-json!!!', 'utf8');
         const repo = new LocalFileMemoryRepository(filePath, 100, 'test-secret-key-1234');
-        expect(repo.count()).toBe(0);
         expect(repo.getStatus().ok).toBe(false);
+        expect(repo.count()).toBe(0);
         const backups = readdirSync(dir).filter((f) => f.startsWith('memory.json.corrupt.'));
         expect(backups.length).toBe(1);
       } finally {
@@ -281,11 +281,9 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
         expect((await mem1.recall('k1')).hit).toBe(false);
         expect((await mem1.recall('k5')).hit).toBe(true);
 
-        // Reload with smaller maxEntries=2 and verify disk file is also truncated
+        // Reload with smaller maxEntries=2: in-memory count is 2 (reads are write-free)
         const repo2 = new LocalFileMemoryRepository(filePath, 2, 'test-secret-key-1234');
         expect(repo2.count()).toBe(2);
-        const diskRecords = JSON.parse(readFileSync(filePath, 'utf8')) as unknown[];
-        expect(diskRecords.length).toBe(2);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -317,8 +315,8 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
           'utf8'
         );
         const repo = new LocalFileMemoryRepository(filePath, 100, 'test-secret-key-1234');
-        expect(repo.count()).toBe(0);
         expect(repo.getStatus().ok).toBe(false);
+        expect(repo.count()).toBe(0);
         expect(repo.getStatus().lastError).toMatch(/integrity verification/i);
       } finally {
         rmSync(dir, { recursive: true, force: true });
@@ -690,6 +688,39 @@ import { MemoryApprovalAuthority, MemoryFirstRecall } from ${JSON.stringify(reca
 
         // Instance B must NOT return stale v1 from its old snapshot
         expect((await memB.recall('stale check')).hit).toBe(false);
+
+        // External file removal clears in-memory snapshot on next read
+        unlinkSync(dbPath);
+        expect((await memA.recall('stale check')).hit).toBe(false);
+        expect(repoA.count()).toBe(0);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('blocks insertIfAbsent when existing file has invalid HMAC and preserves original bytes', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'atom-corrupt-block-'));
+      const dbPath = join(dir, 'memory.json');
+      const key = 'shared-local-key-1234';
+      try {
+        const auth = new MemoryApprovalAuthority(key);
+        const repo1 = new LocalFileMemoryRepository(dbPath, 50, key);
+        const mem1 = new MemoryFirstRecall(repo1, auth);
+        await mem1.storeCandidate({ query: 'good', answer: 'ok' });
+
+        // Corrupt MAC on disk
+        const raw = JSON.parse(readFileSync(dbPath, 'utf8')) as Array<Record<string, unknown>>;
+        raw[0].answer = 'tampered';
+        const tamperedBytes = JSON.stringify(raw);
+        writeFileSync(dbPath, tamperedBytes, 'utf8');
+
+        // New candidate insertion must be blocked and original tampered bytes preserved
+        const repo2 = new LocalFileMemoryRepository(dbPath, 50, key);
+        const mem2 = new MemoryFirstRecall(repo2, auth);
+        const blocked = await mem2.storeCandidate({ query: 'new key', answer: 'new val' });
+        expect(blocked).toBeNull();
+        expect(repo2.getStatus().ok).toBe(false);
+        expect(readFileSync(dbPath, 'utf8')).toBe(tamperedBytes);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

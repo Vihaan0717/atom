@@ -94,7 +94,8 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
   constructor(
     private readonly filePath: string,
     private readonly maxEntries = 5000,
-    private readonly signingKey: string
+    private readonly signingKey: string,
+    private readonly lockTimeoutMs = 500
   ) {
     if (!Number.isInteger(maxEntries) || maxEntries < 1) {
       throw new RangeError('maxEntries must be a positive integer.');
@@ -102,7 +103,7 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
     if (!signingKey || signingKey.length < 8) {
       throw new Error('A valid signingKey is required for LocalFileMemoryRepository.');
     }
-    this.loadFromDisk();
+    this.loadFromDisk(false);
   }
 
   getStatus(): LocalMemoryStoreStatus {
@@ -123,8 +124,12 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
     }
   }
 
-  private loadFromDisk(): void {
-    if (!existsSync(this.filePath)) return;
+  private loadFromDisk(allowFlushOnCap: boolean): boolean {
+    if (!existsSync(this.filePath)) {
+      this.records = new Map();
+      this.lastError = null;
+      return true;
+    }
     try {
       const raw = readFileSync(this.filePath, 'utf8');
       const parsed = JSON.parse(raw) as unknown;
@@ -145,15 +150,16 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
         // NEVER overwrite memory.json when HMAC/validation fails; preserve original database untouched.
         this.records.clear();
         this.lastError = `${discarded} record(s) failed integrity verification; original database preserved untouched on disk.`;
-        return;
+        return false;
       }
       this.records = nextRecords;
       const beforeCap = this.records.size;
       this.enforceCapacity();
-      if (this.records.size < beforeCap) {
+      if (allowFlushOnCap && this.records.size < beforeCap) {
         this.flushToDisk();
       }
       this.lastError = null;
+      return true;
     } catch (err) {
       this.records.clear();
       this.lastError = err instanceof Error ? err.message : String(err);
@@ -164,6 +170,7 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
       } catch {
         // Ignore backup failure if file is locked
       }
+      return false;
     }
   }
 
@@ -195,15 +202,19 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
       mkdirSync(dir, { recursive: true });
     }
     const lockPath = `${this.filePath}.lock`;
+    const maxAttempts = Math.max(1, Math.ceil(this.lockTimeoutMs / 10));
     let fd: number | null = null;
-    for (let attempt = 0; attempt < 50; attempt++) {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
         fd = openSync(lockPath, 'wx');
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() }), 'utf8');
         break;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
-        if (code !== 'EEXIST' || attempt === 49) {
-          throw new Error(`Failed to acquire memory store lock at ${lockPath}.`);
+        if (code !== 'EEXIST' || attempt === maxAttempts - 1) {
+          throw new Error(
+            `Failed to acquire memory store lock at ${lockPath} within ${this.lockTimeoutMs}ms. If no writer process is active, remove the stale lock manually.`
+          );
         }
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
       }
@@ -227,7 +238,7 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
   }
 
   getByNormalizedKey(normalizedKey: string): VerifiedMemoryRecord | null {
-    this.loadFromDisk();
+    if (!this.loadFromDisk(false)) return null;
     const rec = this.records.get(normalizedKey);
     return rec ? structuredClone(rec) : null;
   }
@@ -244,7 +255,7 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
 
   insertIfAbsent(record: VerifiedMemoryRecord): boolean {
     return this.withFileLock(() => {
-      this.loadFromDisk();
+      if (!this.loadFromDisk(true)) return false;
       if (this.records.has(record.normalizedKey)) return false;
       this.writeRecord(record);
       return true;
@@ -253,7 +264,7 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
 
   upsertIfVersionMatches(record: VerifiedMemoryRecord, expectedVersion: number): boolean {
     return this.withFileLock(() => {
-      this.loadFromDisk();
+      if (!this.loadFromDisk(true)) return false;
       const existing = this.records.get(record.normalizedKey);
       if (!existing || existing.version !== expectedVersion) return false;
       this.writeRecord(record);
@@ -262,6 +273,7 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
   }
 
   count(): number {
+    this.loadFromDisk(false);
     return this.records.size;
   }
 }
