@@ -847,6 +847,12 @@ import { MemoryApprovalAuthority, MemoryFirstRecall } from ${JSON.stringify(reca
         const [r1, r2] = await Promise.all([runChild(), runChild()]);
         const versions = [JSON.parse(r1).version, JSON.parse(r2).version].sort();
         expect([[1, 2], [1, null]]).toContainEqual(versions);
+
+        const verifyRepo = new LocalFileMemoryRepository(dbPath, 50, 'shared-race-key-1234');
+        expect(verifyRepo.count()).toBe(1);
+        const stored = verifyRepo.getByNormalizedKey('race-topic');
+        expect(stored?.version).toBe(versions.includes(2) ? 2 : 1);
+        expect(stored?.answer).toMatch(/^pid-\d+$/);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

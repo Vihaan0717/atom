@@ -332,8 +332,12 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
     try {
       if (!existsSync(lockPath)) return;
       const meta = JSON.parse(readFileSync(lockPath, 'utf8')) as { ownerToken?: string };
-      if (meta.ownerToken === ownerToken) {
-        unlinkSync(lockPath);
+      if (meta.ownerToken !== ownerToken) return;
+      const releasePath = `${lockPath}.releasing.${ownerToken}`;
+      renameSync(lockPath, releasePath);
+      const verified = JSON.parse(readFileSync(releasePath, 'utf8')) as { ownerToken?: string };
+      if (verified.ownerToken === ownerToken) {
+        unlinkSync(releasePath);
       }
     } catch {
       // Never delete a lock whose ownership cannot be verified
