@@ -556,7 +556,28 @@ describe('Milestone 01.7.4 — TrustedOwnerApprovalGateway', () => {
     );
     expect(((await recall3.json()) as { hit: boolean }).hit).toBe(false);
 
-    // 8. Missing record_mac in SQLite fails closed
+    // 8. Concurrent initial creations: only one succeeds
+    const [c1, c2] = await Promise.all([
+      handleRequest(
+        new Request('https://atom.example.com/api/memory/recall/candidate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Cf-Access-Jwt-Assertion': jwt },
+          body: JSON.stringify({ query: 'race-key', answer: 'first', confidence: 0.9 }),
+        }),
+        workerEnv
+      ),
+      handleRequest(
+        new Request('https://atom.example.com/api/memory/recall/candidate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Cf-Access-Jwt-Assertion': jwt },
+          body: JSON.stringify({ query: 'race-key', answer: 'second', confidence: 0.9 }),
+        }),
+        workerEnv
+      ),
+    ]);
+    expect([c1.status, c2.status].sort()).toEqual([201, 400]);
+
+    // 9. Missing record_mac in SQLite fails closed
     sqlite.exec(`UPDATE verified_memory_records SET verification_status = 'verified', record_mac = NULL`);
     const recall4 = await handleRequest(
       new Request('https://atom.example.com/api/memory/recall?q=SQLite%20D1%20fact', {

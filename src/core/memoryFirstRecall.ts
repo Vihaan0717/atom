@@ -344,6 +344,10 @@ export class MemoryFirstRecall {
       if (typeof existing.recordMac !== 'string' || !existing.recordMac) return null;
       if (existing.recordMac !== (await this.#authority.computeMac(existing))) return null;
     }
+    if (existing) {
+      if (typeof existing.recordMac !== 'string' || !existing.recordMac) return null;
+      if (existing.recordMac !== (await this.#authority.computeMac(existing))) return null;
+    }
     const now = new Date().toISOString();
     const version = (existing?.version ?? 0) + 1;
     const history: VerificationHistoryEvent[] = [
@@ -384,6 +388,10 @@ export class MemoryFirstRecall {
     const normalizedKey = normalizeQuery(query);
     if (!normalizedKey) return null;
     const existing = await this.#repo.getByNormalizedKey(normalizedKey);
+    if (existing) {
+      if (typeof existing.recordMac !== 'string' || !existing.recordMac) return null;
+      if (existing.recordMac !== (await this.#authority.computeMac(existing))) return null;
+    }
     if (!existing || existing.verificationStatus === 'superseded') return null;
     if (typeof existing.recordMac !== 'string' || !existing.recordMac) return null;
     if (existing.recordMac !== (await this.#authority.computeMac(existing))) return null;
@@ -411,13 +419,8 @@ export class MemoryFirstRecall {
       ],
     };
     updated.recordMac = await this.#authority.computeMac(updated);
-    if (this.#repo.upsertIfVersionMatches) {
-      const ok = await this.#repo.upsertIfVersionMatches(updated, existing.version);
-      if (!ok) return null;
-    } else {
-      await this.#repo.upsert(updated);
-    }
-    return updated;
+    const ok = await this.#repo.upsertIfVersionMatches(updated, existing.version);
+    return ok ? updated : null;
   }
 
   async supersedeMemory(
@@ -428,6 +431,10 @@ export class MemoryFirstRecall {
     const normalizedKey = normalizeQuery(query);
     if (!normalizedKey) return null;
     const existing = await this.#repo.getByNormalizedKey(normalizedKey);
+    if (existing) {
+      if (typeof existing.recordMac !== 'string' || !existing.recordMac) return null;
+      if (existing.recordMac !== (await this.#authority.computeMac(existing))) return null;
+    }
     if (!existing) return null;
     if (typeof existing.recordMac !== 'string' || !existing.recordMac) return null;
     if (existing.recordMac !== (await this.#authority.computeMac(existing))) return null;
@@ -453,13 +460,8 @@ export class MemoryFirstRecall {
       ],
     };
     updated.recordMac = await this.#authority.computeMac(updated);
-    if (this.#repo.upsertIfVersionMatches) {
-      const ok = await this.#repo.upsertIfVersionMatches(updated, existing.version);
-      if (!ok) return null;
-    } else {
-      await this.#repo.upsert(updated);
-    }
-    return updated;
+    const ok = await this.#repo.upsertIfVersionMatches(updated, existing.version);
+    return ok ? updated : null;
   }
 
   /**
@@ -480,6 +482,10 @@ export class MemoryFirstRecall {
     if (!normalizedKey) return null;
 
     const existing = await this.#repo.getByNormalizedKey(normalizedKey);
+    if (existing) {
+      if (typeof existing.recordMac !== 'string' || !existing.recordMac) return null;
+      if (existing.recordMac !== (await this.#authority.computeMac(existing))) return null;
+    }
     const now = new Date().toISOString();
     const id = existing?.id ?? `mem-${computeSimpleHash(normalizedKey)}`;
     const version = (existing?.version ?? 0) + 1;
@@ -521,8 +527,10 @@ export class MemoryFirstRecall {
       ],
     };
     record.recordMac = await this.#authority.computeMac(record);
-    await this.#repo.upsert(record);
-    return record;
+    const saved = existing
+      ? await this.#repo.upsertIfVersionMatches(record, existing.version)
+      : await this.#repo.insertIfAbsent(record);
+    return saved ? record : null;
   }
 
   async recall(query: string, minConfidence = 0.8): Promise<RecallResult> {

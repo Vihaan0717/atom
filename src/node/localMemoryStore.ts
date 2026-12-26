@@ -203,12 +203,14 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
   }
 
   insertIfAbsent(record: VerifiedMemoryRecord): boolean {
+    this.loadFromDisk();
     if (this.records.has(record.normalizedKey)) return false;
     this.upsert(record);
     return true;
   }
 
   upsertIfVersionMatches(record: VerifiedMemoryRecord, expectedVersion: number): boolean {
+    this.loadFromDisk();
     const existing = this.records.get(record.normalizedKey);
     if (!existing || existing.version !== expectedVersion) return false;
     this.upsert(record);
