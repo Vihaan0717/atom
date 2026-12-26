@@ -160,17 +160,15 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
 
   private quarantineCorruptedDatabase(reason: string, alreadyLocked: boolean): void {
     const run = () => {
-      if (existsSync(this.quarantinePath)) return;
+      if (existsSync(this.quarantinePath) || !existsSync(this.filePath)) return;
       // Re-read and revalidate under lock so a stale pre-lock read never quarantines a recovered DB
-      if (existsSync(this.filePath)) {
-        try {
-          const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as unknown;
-          if (Array.isArray(parsed) && parsed.every((r) => isValidMemoryRecord(r, this.signingKey))) {
-            return;
-          }
-        } catch {
-          // Still corrupted; proceed with quarantine
+      try {
+        const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as unknown;
+        if (Array.isArray(parsed) && parsed.every((r) => isValidMemoryRecord(r, this.signingKey))) {
+          return;
         }
+      } catch {
+        // Still corrupted; proceed with quarantine
       }
       const backupPath = `${this.filePath}.corrupt.${Date.now()}.${randomUUID().slice(0, 8)}`;
       const tmpQ = `${this.quarantinePath}.tmp.${process.pid}`;

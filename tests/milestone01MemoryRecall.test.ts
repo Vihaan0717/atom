@@ -816,5 +816,40 @@ import { MemoryApprovalAuthority, MemoryFirstRecall } from ${JSON.stringify(reca
         rmSync(dir, { recursive: true, force: true });
       }
     });
+
+    it('serializes concurrent initial creations across two real child processes', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'atom-proc-race-'));
+      const dbPath = join(dir, 'memory.json');
+      const script = join(dir, 'race.ts');
+      const localMemUrl = pathToFileURL(join(process.cwd(), 'src/node/localMemoryStore.ts')).href;
+      const recallUrl = pathToFileURL(join(process.cwd(), 'src/core/memoryFirstRecall.ts')).href;
+      try {
+        writeFileSync(
+          script,
+          `import { LocalFileMemoryRepository } from ${JSON.stringify(localMemUrl)};
+import { MemoryApprovalAuthority, MemoryFirstRecall } from ${JSON.stringify(recallUrl)};
+(async () => {
+  const key = 'shared-race-key-1234';
+  const mem = new MemoryFirstRecall(new LocalFileMemoryRepository(${JSON.stringify(dbPath)}, 50, key, 2000), new MemoryApprovalAuthority(key));
+  const res = await mem.storeCandidate({ query: 'race-topic', answer: 'pid-' + process.pid });
+  console.log(JSON.stringify({ version: res?.version ?? null }));
+})();`,
+          'utf8'
+        );
+        const { spawn } = await import('node:child_process');
+        const runChild = () =>
+          new Promise<string>((resolve, reject) => {
+            const child = spawn('npx', ['tsx', script], { shell: true });
+            let out = '';
+            child.stdout.on('data', (d) => (out += d.toString()));
+            child.on('close', (code) => (code === 0 ? resolve(out.trim()) : reject(new Error(`exit ${code}`))));
+          });
+        const [r1, r2] = await Promise.all([runChild(), runChild()]);
+        const versions = [JSON.parse(r1).version, JSON.parse(r2).version].sort();
+        expect([[1, 2], [1, null]]).toContainEqual(versions);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }, 60000);
   });
 });
