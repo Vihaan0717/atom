@@ -797,5 +797,24 @@ import { MemoryApprovalAuthority, MemoryFirstRecall } from ${JSON.stringify(reca
         rmSync(dir, { recursive: true, force: true });
       }
     });
+
+    it('completes interrupted backup rename during quarantine recovery', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'atom-interrupted-bak-'));
+      const dbPath = join(dir, 'memory.json');
+      const qPath = `${dbPath}.quarantine.json`;
+      const bakPath = `${dbPath}.corrupt.interrupted.bak`;
+      const key = 'shared-local-key-1234';
+      try {
+        writeFileSync(dbPath, '{corrupted', 'utf8');
+        writeFileSync(qPath, JSON.stringify({ backupPath: bakPath, reason: 'corrupt' }), 'utf8');
+        const repo = new LocalFileMemoryRepository(dbPath, 50, key);
+        expect(repo.acknowledgeQuarantineAndReset(OWNER_PRINCIPAL)).toBe(true);
+        expect(existsSync(bakPath)).toBe(true);
+        expect(readFileSync(bakPath, 'utf8')).toBe('{corrupted');
+        expect(existsSync(qPath)).toBe(false);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 });

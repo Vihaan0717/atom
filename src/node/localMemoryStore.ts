@@ -139,8 +139,13 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
         try {
           const q = JSON.parse(readFileSync(this.quarantinePath, 'utf8')) as { backupPath?: string };
           if (q.backupPath && !existsSync(q.backupPath)) {
-            this.lastError = 'Quarantine backup missing; refusing to clear quarantine.';
-            return false;
+            if (existsSync(this.filePath)) {
+              // Complete interrupted backup rename before clearing quarantine
+              renameSync(this.filePath, q.backupPath);
+            } else {
+              this.lastError = 'Quarantine backup missing; refusing to clear quarantine.';
+              return false;
+            }
           }
         } catch {
           return false;
@@ -156,6 +161,17 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
   private quarantineCorruptedDatabase(reason: string, alreadyLocked: boolean): void {
     const run = () => {
       if (existsSync(this.quarantinePath)) return;
+      // Re-read and revalidate under lock so a stale pre-lock read never quarantines a recovered DB
+      if (existsSync(this.filePath)) {
+        try {
+          const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as unknown;
+          if (Array.isArray(parsed) && parsed.every((r) => isValidMemoryRecord(r, this.signingKey))) {
+            return;
+          }
+        } catch {
+          // Still corrupted; proceed with quarantine
+        }
+      }
       const backupPath = `${this.filePath}.corrupt.${Date.now()}.${randomUUID().slice(0, 8)}`;
       const tmpQ = `${this.quarantinePath}.tmp.${process.pid}`;
       const fd = openSync(tmpQ, 'w');
