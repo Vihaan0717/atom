@@ -775,5 +775,27 @@ import { MemoryApprovalAuthority, MemoryFirstRecall } from ${JSON.stringify(reca
         rmSync(dir, { recursive: true, force: true });
       }
     });
+
+    it('never deletes a replacement lock with a different ownerToken', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'atom-lock-owner-'));
+      const dbPath = join(dir, 'memory.json');
+      const lockPath = `${dbPath}.lock`;
+      const key = 'shared-local-key-1234';
+      try {
+        const repo = new LocalFileMemoryRepository(dbPath, 50, key);
+        writeFileSync(
+          lockPath,
+          JSON.stringify({ pid: 99999, acquiredAt: new Date().toISOString(), ownerToken: 'other-owner' }),
+          'utf8'
+        );
+        (repo as unknown as { unlinkLockIfOwned(p: string, t: string): void }).unlinkLockIfOwned(
+          lockPath,
+          'my-owner'
+        );
+        expect(existsSync(lockPath)).toBe(true);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 });

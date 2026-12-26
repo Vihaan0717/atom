@@ -4,7 +4,7 @@
  */
 
 import { createHmac, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -136,6 +136,15 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
     }
     return this.withFileLock(() => {
       if (existsSync(this.quarantinePath)) {
+        try {
+          const q = JSON.parse(readFileSync(this.quarantinePath, 'utf8')) as { backupPath?: string };
+          if (q.backupPath && !existsSync(q.backupPath)) {
+            this.lastError = 'Quarantine backup missing; refusing to clear quarantine.';
+            return false;
+          }
+        } catch {
+          return false;
+        }
         unlinkSync(this.quarantinePath);
       }
       this.records.clear();
@@ -144,26 +153,39 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
     });
   }
 
-  private quarantineCorruptedDatabase(reason: string): void {
-    const backupPath = `${this.filePath}.corrupt.${Date.now()}`;
-    // Write quarantine marker FIRST; never swallow failure so storage cannot appear clean/empty
-    const tmpQ = `${this.quarantinePath}.tmp.${process.pid}`;
-    writeFileSync(
-      tmpQ,
-      JSON.stringify({
-        backupPath,
-        reason,
-        quarantinedAt: new Date().toISOString(),
-      }),
-      'utf8'
-    );
-    renameSync(tmpQ, this.quarantinePath);
-    if (existsSync(this.filePath)) {
-      renameSync(this.filePath, backupPath);
+  private quarantineCorruptedDatabase(reason: string, alreadyLocked: boolean): void {
+    const run = () => {
+      if (existsSync(this.quarantinePath)) return;
+      const backupPath = `${this.filePath}.corrupt.${Date.now()}.${randomUUID().slice(0, 8)}`;
+      const tmpQ = `${this.quarantinePath}.tmp.${process.pid}`;
+      const fd = openSync(tmpQ, 'w');
+      try {
+        writeFileSync(
+          fd,
+          JSON.stringify({
+            backupPath,
+            reason,
+            quarantinedAt: new Date().toISOString(),
+          }),
+          'utf8'
+        );
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(tmpQ, this.quarantinePath);
+      if (existsSync(this.filePath)) {
+        renameSync(this.filePath, backupPath);
+      }
+    };
+    if (alreadyLocked) {
+      run();
+    } else {
+      this.withFileLock(run);
     }
   }
 
-  private loadFromDisk(allowFlushOnCap: boolean): boolean {
+  private loadFromDisk(allowFlushOnCap: boolean, alreadyLocked = false): boolean {
     if (existsSync(this.quarantinePath)) {
       this.records.clear();
       try {
@@ -198,7 +220,7 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
       if (discarded > 0) {
         this.records.clear();
         this.lastError = `${discarded} record(s) failed integrity verification; original database preserved untouched on disk.`;
-        this.quarantineCorruptedDatabase(this.lastError);
+        this.quarantineCorruptedDatabase(this.lastError, alreadyLocked);
         return false;
       }
       this.records = nextRecords;
@@ -212,7 +234,7 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
     } catch (err) {
       this.records.clear();
       this.lastError = err instanceof Error ? err.message : String(err);
-      this.quarantineCorruptedDatabase(this.lastError);
+      this.quarantineCorruptedDatabase(this.lastError, alreadyLocked);
       return false;
     }
   }
@@ -322,7 +344,7 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
 
   insertIfAbsent(record: VerifiedMemoryRecord): boolean {
     return this.withFileLock(() => {
-      if (!this.loadFromDisk(true)) return false;
+      if (!this.loadFromDisk(true, true)) return false;
       if (this.records.has(record.normalizedKey)) return false;
       this.writeRecord(record);
       return true;
@@ -331,7 +353,7 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
 
   upsertIfVersionMatches(record: VerifiedMemoryRecord, expectedVersion: number): boolean {
     return this.withFileLock(() => {
-      if (!this.loadFromDisk(true)) return false;
+      if (!this.loadFromDisk(true, true)) return false;
       const existing = this.records.get(record.normalizedKey);
       if (!existing || existing.version !== expectedVersion) return false;
       this.writeRecord(record);
