@@ -61,12 +61,12 @@ describe('Agent Voice Profiles & Personas', () => {
     const session = new VoiceSessionManager(speech, speech);
 
     const jarvisResult = await session.speakResponse('Good morning. Priorities are ready.', 'en-IN', 'jarvis');
-    expect(jarvisResult.speakerHint).toBe('arvind');
+    expect(jarvisResult.speakerHint).toBe('arvind_en_executive');
     expect(jarvisResult.voiceProfile?.gender).toBe('male');
     expect(jarvisResult.voiceProfile?.tone).toBe('calm-authoritative');
 
     const researchResult = await session.speakResponse('I found three primary sources.', 'en-IN', 'research');
-    expect(researchResult.speakerHint).toBe('pavithra');
+    expect(researchResult.speakerHint).toBe('pavithra_en_analyst');
     expect(researchResult.voiceProfile?.gender).toBe('female');
     expect(researchResult.voiceProfile?.tone).toBe('curious-analytical');
 
@@ -86,16 +86,18 @@ describe('Agent Voice Profiles & Personas', () => {
     expect(mapRateToSarvamPace(0.2)).toBe(0.5);
     expect(mapRateToSarvamPace(2.5)).toBe(2.0);
 
-    expect(getAgentSpeakerForLanguage('research', 'en-IN')).toBe('pavithra');
-    expect(getAgentSpeakerForLanguage('research', 'hi-IN')).toBe('anushka');
-    expect(getAgentSpeakerForLanguage('research', 'te-IN')).toBe('manisha');
+    expect(getAgentSpeakerForLanguage('research', 'en-IN')).toBe('pavithra_en_analyst');
+    expect(getAgentSpeakerForLanguage('research', 'hi-IN')).toBe('simran_hi_customer');
+    expect(getAgentSpeakerForLanguage('research', 'te-IN')).toBe('pavithra_te_analyst');
   });
 
-  it('sends exact speaker, language, pitch, pace, and fallback payload through SarvamProductionAdapter', async () => {
+  it('sends exact REST fields, decodes base64 audio, and handles fallback payload', async () => {
+    const sampleBytes = new Uint8Array([82, 73, 70, 70]); // "RIFF"
+    const sampleB64 = Buffer.from(sampleBytes).toString('base64');
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
-      json: async () => ({ audios: ['AAAA'] }),
+      json: async () => ({ audios: [sampleB64] }),
     });
     vi.stubGlobal('fetch', fetchMock);
 
@@ -106,18 +108,20 @@ describe('Agent Voice Profiles & Personas', () => {
     const session = new VoiceSessionManager(new MockSpeechProvider(), adapter);
 
     const res = await session.speakResponse('నమస్కారం', 'te-IN', 'auditor');
-    expect(res.speakerHint).toBe('amol');
+    expect(res.speakerHint).toBe('amol_te_auditor');
+    expect(res.audioBytes).toBe(4);
+    expect(res.audioData).toEqual(sampleBytes);
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     const body = JSON.parse(String(init.body));
     expect(body).toEqual({
       model: 'bulbul:v4-flash',
-      target_language_code: 'te-IN',
-      speaker: 'amol',
+      language_code: 'te-IN',
+      speaker: 'amol_te_auditor',
       pitch: -0.06,
       pace: 0.95,
-      inputs: ['నమస్కారం'],
+      text: 'నమస్కారం',
     });
 
     await session.speakResponse('Fallback voice', 'en-IN');
@@ -125,12 +129,24 @@ describe('Agent Voice Profiles & Personas', () => {
     const fallbackBody = JSON.parse(String(fallbackInit.body));
     expect(fallbackBody).toEqual({
       model: 'bulbul:v4-flash',
-      target_language_code: 'en-IN',
-      speaker: 'anushka',
+      language_code: 'en-IN',
+      speaker: 'simran_en_customer',
       pitch: 0,
       pace: 1,
-      inputs: ['Fallback voice'],
+      text: 'Fallback voice',
     });
+  });
+
+  it('does not report voiceProfile as applied when provider lacks synthesizeWithProfile', async () => {
+    const basicTts: TextToSpeechProvider = {
+      providerId: 'basic_tts',
+      async synthesize(text) {
+        return { audioBytes: text.length, durationMs: 200, cancelled: false };
+      },
+    };
+    const session = new VoiceSessionManager(new MockSpeechProvider(), basicTts);
+    const res = await session.speakResponse('Hello', 'en-IN', 'jarvis');
+    expect(res.voiceProfile).toBeUndefined();
   });
 
   it('resets isSpeaking() to false when TTS synthesis rejects', async () => {

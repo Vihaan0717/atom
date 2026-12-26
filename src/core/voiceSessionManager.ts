@@ -23,6 +23,7 @@ export interface TextToSpeechProvider {
     durationMs: number;
     cancelled: boolean;
     speakerHint?: string;
+    audioData?: Uint8Array;
   }>;
   synthesizeWithProfile?(
     text: string,
@@ -33,6 +34,7 @@ export interface TextToSpeechProvider {
     durationMs: number;
     cancelled: boolean;
     speakerHint?: string;
+    audioData?: Uint8Array;
   }>;
 }
 
@@ -168,13 +170,14 @@ export class VoiceSessionManager {
     this.speaking = true;
     this.bargeInTriggered = false;
     try {
-      const result = voiceProfile && this.tts.synthesizeWithProfile
-        ? await this.tts.synthesizeWithProfile(text, lang, voiceProfile)
+      const canUseProfile = Boolean(voiceProfile && this.tts.synthesizeWithProfile);
+      const result = canUseProfile
+        ? await this.tts.synthesizeWithProfile!(text, lang, voiceProfile)
         : await this.tts.synthesize(text, lang);
       this.history.push({ role: 'assistant', text, language: lang });
       return {
         ...result,
-        voiceProfile,
+        voiceProfile: canUseProfile ? voiceProfile : undefined,
       };
     } finally {
       this.speaking = false;

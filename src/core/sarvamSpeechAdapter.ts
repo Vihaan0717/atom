@@ -118,7 +118,7 @@ export class SarvamProductionAdapter implements SpeechToTextProvider, TextToSpee
     text: string,
     language: SupportedVoiceLanguage = 'en-IN',
     signal?: AbortSignal
-  ): Promise<{ audioBytes: number; durationMs: number; cancelled: boolean; speakerHint?: string }> {
+  ): Promise<{ audioBytes: number; durationMs: number; cancelled: boolean; speakerHint?: string; audioData?: Uint8Array }> {
     return this.synthesizeWithProfile(text, language, undefined, signal);
   }
 
@@ -127,7 +127,7 @@ export class SarvamProductionAdapter implements SpeechToTextProvider, TextToSpee
     language: SupportedVoiceLanguage = 'en-IN',
     voiceProfile?: AgentVoiceProfile,
     signal?: AbortSignal
-  ): Promise<{ audioBytes: number; durationMs: number; cancelled: boolean; speakerHint?: string }> {
+  ): Promise<{ audioBytes: number; durationMs: number; cancelled: boolean; speakerHint?: string; audioData?: Uint8Array }> {
     this.assertAuthorized(language);
     if (signal?.aborted) {
       return { audioBytes: 0, durationMs: 0, cancelled: true };
@@ -135,7 +135,7 @@ export class SarvamProductionAdapter implements SpeechToTextProvider, TextToSpee
 
     const speaker = voiceProfile
       ? getAgentSpeakerForLanguage(voiceProfile.agentId, language)
-      : 'anushka';
+      : 'simran_en_customer';
     const pitch = voiceProfile ? mapPitchToSarvam(voiceProfile.pitch) : 0;
     const pace = voiceProfile ? mapRateToSarvamPace(voiceProfile.rate) : 1.0;
 
@@ -148,11 +148,11 @@ export class SarvamProductionAdapter implements SpeechToTextProvider, TextToSpee
       },
       body: JSON.stringify({
         model: 'bulbul:v4-flash',
-        target_language_code: language,
+        language_code: language,
         speaker,
         pitch,
         pace,
-        inputs: [text],
+        text,
       }),
       signal,
     }).catch((err) => {
@@ -165,11 +165,26 @@ export class SarvamProductionAdapter implements SpeechToTextProvider, TextToSpee
 
     const data = (await res.json()) as { audios?: string[] };
     const b64 = data.audios?.[0] ?? '';
+    const audioData = decodeBase64Audio(b64);
     return {
-      audioBytes: Math.floor((b64.length * 3) / 4),
+      audioBytes: audioData.byteLength,
       durationMs: Math.max(200, text.length * 40),
       cancelled: false,
       speakerHint: speaker,
+      audioData,
     };
   }
+}
+
+function decodeBase64Audio(b64: string): Uint8Array {
+  if (!b64) return new Uint8Array(0);
+  if (typeof Buffer !== 'undefined') {
+    return new Uint8Array(Buffer.from(b64, 'base64'));
+  }
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
 }

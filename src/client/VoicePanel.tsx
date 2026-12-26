@@ -54,7 +54,13 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({ onTranscriptSubmit }) =>
       const turn = await sessionRef.current!.handleUserTurn(text);
       const reply = `Routed intent: ${turn.route.intent} (${turn.activeLanguage})`;
       setResponseText(reply);
-      await sessionRef.current!.speakResponse(reply, turn.activeLanguage, 'jarvis');
+      const ttsResult = await sessionRef.current!.speakResponse(reply, turn.activeLanguage, 'jarvis');
+      if (ttsResult.audioData && ttsResult.audioData.byteLength > 0 && typeof Audio !== 'undefined' && typeof URL !== 'undefined') {
+        const blobUrl = URL.createObjectURL(new Blob([new Uint8Array(ttsResult.audioData)], { type: 'audio/wav' }));
+        const audio = new Audio(blobUrl);
+        audio.onended = () => URL.revokeObjectURL(blobUrl);
+        await audio.play().catch(() => URL.revokeObjectURL(blobUrl));
+      }
       onTranscriptSubmit?.(text);
     } finally {
       setProcessing(false);
