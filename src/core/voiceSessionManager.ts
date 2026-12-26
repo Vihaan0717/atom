@@ -4,6 +4,8 @@
  * Supports Telugu (te-IN), Hindi (hi-IN), Indian English (en-IN), turn-taking, and barge-in.
  */
 import { VoiceIntentRouter, type IntentRouteResult, type SupportedVoiceLanguage } from './voiceIntentRouter';
+import { getAgentVoiceProfile, type AgentVoiceProfile } from './agentVoiceProfiles';
+import type { AgentId } from './types';
 
 export interface SpeechToTextProvider {
   readonly providerId: string;
@@ -20,6 +22,17 @@ export interface TextToSpeechProvider {
     audioBytes: number;
     durationMs: number;
     cancelled: boolean;
+    speakerHint?: string;
+  }>;
+  synthesizeWithProfile?(
+    text: string,
+    language: SupportedVoiceLanguage,
+    voiceProfile?: AgentVoiceProfile
+  ): Promise<{
+    audioBytes: number;
+    durationMs: number;
+    cancelled: boolean;
+    speakerHint?: string;
   }>;
 }
 
@@ -40,6 +53,15 @@ export class MockSpeechProvider implements SpeechToTextProvider, TextToSpeechPro
       audioBytes: text.length * 160,
       durationMs: Math.max(200, text.length * 40),
       cancelled: false,
+    };
+  }
+
+  async synthesizeWithProfile(text: string, _language: SupportedVoiceLanguage, voiceProfile?: AgentVoiceProfile) {
+    return {
+      audioBytes: text.length * 160,
+      durationMs: Math.max(200, text.length * 40),
+      cancelled: false,
+      speakerHint: voiceProfile?.ttsSpeakerHint,
     };
   }
 }
@@ -67,10 +89,14 @@ export class SarvamSpeechAdapter implements SpeechToTextProvider, TextToSpeechPr
     throw new Error('BLOCKED_CONFIGURATION: Live Sarvam WebSocket streaming requires owner-authorized runtime.');
   }
 
-  async synthesize(_text: string, _language: SupportedVoiceLanguage): Promise<{
+  async synthesize(
+    _text: string,
+    _language: SupportedVoiceLanguage
+  ): Promise<{
     audioBytes: number;
     durationMs: number;
     cancelled: boolean;
+    speakerHint?: string;
   }> {
     if (!this.liveTestsEnabled || !this.apiKey) {
       throw new Error('BLOCKED_CONFIGURATION: Sarvam TTS requires VOICE_LIVE_PROVIDER_TESTS=true and SARVAM_API_KEY.');
@@ -136,13 +162,19 @@ export class VoiceSessionManager {
     };
   }
 
-  public async speakResponse(text: string, language?: SupportedVoiceLanguage) {
+  public async speakResponse(text: string, language?: SupportedVoiceLanguage, agentId?: AgentId) {
     const lang = language || this.activeLanguage;
+    const voiceProfile = agentId ? getAgentVoiceProfile(agentId) : undefined;
     this.speaking = true;
     this.bargeInTriggered = false;
-    const result = await this.tts.synthesize(text, lang);
+    const result = voiceProfile && this.tts.synthesizeWithProfile
+      ? await this.tts.synthesizeWithProfile(text, lang, voiceProfile)
+      : await this.tts.synthesize(text, lang);
     this.speaking = false;
     this.history.push({ role: 'assistant', text, language: lang });
-    return result;
+    return {
+      ...result,
+      voiceProfile,
+    };
   }
 }
