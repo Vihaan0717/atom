@@ -725,5 +725,49 @@ import { MemoryApprovalAuthority, MemoryFirstRecall } from ${JSON.stringify(reca
         rmSync(dir, { recursive: true, force: true });
       }
     });
+
+    it('quarantines malformed JSON across instances until owner-authorized recovery', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'atom-quarantine-'));
+      const dbPath = join(dir, 'memory.json');
+      const key = 'shared-local-key-1234';
+      try {
+        writeFileSync(dbPath, '{malformed-json!!!', 'utf8');
+        const repo1 = new LocalFileMemoryRepository(dbPath, 50, key);
+        const mem1 = new MemoryFirstRecall(repo1, new MemoryApprovalAuthority(key));
+        expect(repo1.getStatus().ok).toBe(false);
+        expect(await mem1.storeCandidate({ query: 'q1', answer: 'a1' })).toBeNull();
+
+        // New instance must also remain quarantined
+        const repo2 = new LocalFileMemoryRepository(dbPath, 50, key);
+        const mem2 = new MemoryFirstRecall(repo2, new MemoryApprovalAuthority(key));
+        expect(repo2.getStatus().ok).toBe(false);
+        expect(await mem2.storeCandidate({ query: 'q1', answer: 'a1' })).toBeNull();
+
+        // Unauthenticated recovery is rejected; owner-authorized recovery succeeds and preserves backup
+        expect(repo2.acknowledgeQuarantineAndReset({ id: 'agent', kind: 'os_local_owner', authenticated: false, permissions: [] })).toBe(false);
+        expect(repo2.acknowledgeQuarantineAndReset(OWNER_PRINCIPAL)).toBe(true);
+        expect(await mem2.storeCandidate({ query: 'q1', answer: 'a1' })).not.toBeNull();
+        const backups = readdirSync(dir).filter((f) => f.startsWith('memory.json.corrupt.'));
+        expect(backups.length).toBe(1);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('fails closed when active lock is held by another writer within lockTimeoutMs', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'atom-lock-timeout-'));
+      const dbPath = join(dir, 'memory.json');
+      const lockPath = `${dbPath}.lock`;
+      const key = 'shared-local-key-1234';
+      try {
+        writeFileSync(lockPath, JSON.stringify({ pid: 99999, acquiredAt: new Date().toISOString() }), 'utf8');
+        const repo = new LocalFileMemoryRepository(dbPath, 50, key, 30);
+        const mem = new MemoryFirstRecall(repo, new MemoryApprovalAuthority(key));
+        await expect(mem.storeCandidate({ query: 'locked', answer: 'val' })).rejects.toThrow(/lock/i);
+        expect(existsSync(lockPath)).toBe(true);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 });

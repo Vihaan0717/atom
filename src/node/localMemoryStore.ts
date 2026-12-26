@@ -8,8 +8,10 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, u
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
+  authorizeOwnerPrincipal,
   computeSimpleHash,
   type MemoryRecallRepository,
+  type OwnerPrincipal,
   type VerifiedMemoryRecord,
 } from '../core/memoryFirstRecall';
 
@@ -124,7 +126,33 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
     }
   }
 
+  private get quarantinePath(): string {
+    return `${this.filePath}.quarantine.json`;
+  }
+
+  acknowledgeQuarantineAndReset(principal: OwnerPrincipal): boolean {
+    if (!authorizeOwnerPrincipal(principal)) {
+      return false;
+    }
+    if (existsSync(this.quarantinePath)) {
+      unlinkSync(this.quarantinePath);
+    }
+    this.records.clear();
+    this.lastError = null;
+    return true;
+  }
+
   private loadFromDisk(allowFlushOnCap: boolean): boolean {
+    if (existsSync(this.quarantinePath)) {
+      this.records.clear();
+      try {
+        const q = JSON.parse(readFileSync(this.quarantinePath, 'utf8')) as { reason?: string };
+        this.lastError = `Database is quarantined: ${q.reason ?? 'corrupted storage'}`;
+      } catch {
+        this.lastError = 'Database is quarantined.';
+      }
+      return false;
+    }
     if (!existsSync(this.filePath)) {
       this.records = new Map();
       this.lastError = null;
@@ -163,12 +191,25 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
     } catch (err) {
       this.records.clear();
       this.lastError = err instanceof Error ? err.message : String(err);
-      // Preserve damaged file for inspection instead of silently destroying it
+      // Preserve damaged file for inspection and write persistent quarantine marker
+      const backupPath = `${this.filePath}.corrupt.${Date.now()}`;
       try {
-        const backupPath = `${this.filePath}.corrupt.${Date.now()}`;
         renameSync(this.filePath, backupPath);
       } catch {
         // Ignore backup failure if file is locked
+      }
+      try {
+        writeFileSync(
+          this.quarantinePath,
+          JSON.stringify({
+            backupPath,
+            reason: this.lastError,
+            quarantinedAt: new Date().toISOString(),
+          }),
+          'utf8'
+        );
+      } catch {
+        // Ignore quarantine write failure
       }
       return false;
     }
@@ -207,7 +248,26 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
         fd = openSync(lockPath, 'wx');
-        writeFileSync(fd, JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() }), 'utf8');
+        try {
+          writeFileSync(
+            fd,
+            JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() }),
+            'utf8'
+          );
+        } catch (writeErr) {
+          try {
+            closeSync(fd);
+          } catch {
+            // ignore
+          }
+          fd = null;
+          try {
+            if (existsSync(lockPath)) unlinkSync(lockPath);
+          } catch {
+            // ignore
+          }
+          throw writeErr;
+        }
         break;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
