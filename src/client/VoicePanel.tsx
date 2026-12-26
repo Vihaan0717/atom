@@ -1,6 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { BrowserMicController, type MicState } from './voiceMicController';
-import { MockSpeechProvider, VoiceSessionManager } from '../core/voiceSessionManager';
+import {
+  MockSpeechProvider,
+  VoiceSessionManager,
+  type TextToSpeechProvider,
+} from '../core/voiceSessionManager';
+import type { AgentVoiceProfile } from '../core/agentVoiceProfiles';
+import type { SupportedVoiceLanguage } from '../core/voiceIntentRouter';
+import type { AgentId } from '../core/types';
 
 export type VoiceConversationState =
   | 'idle'
@@ -17,11 +24,71 @@ export type VoiceConversationState =
   | 'failed'
   | 'cancelled';
 
-export interface VoicePanelProps {
-  onTranscriptSubmit?: (text: string) => void;
+export class BackendTtsProvider implements TextToSpeechProvider {
+  readonly providerId = 'backend_sarvam_tts_proxy';
+
+  constructor(private readonly endpoint = '/api/voice/tts') {}
+
+  async synthesize(text: string, language: SupportedVoiceLanguage) {
+    return this.synthesizeWithProfile(text, language, undefined);
+  }
+
+  async synthesizeWithProfile(
+    text: string,
+    language: SupportedVoiceLanguage,
+    voiceProfile?: AgentVoiceProfile
+  ) {
+    const res = await fetch(this.endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        language,
+        agentId: voiceProfile?.agentId,
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`TTS backend error: HTTP ${res.status}`);
+    }
+    const audioData = new Uint8Array(await res.arrayBuffer());
+    return {
+      audioBytes: audioData.byteLength,
+      durationMs: Math.max(200, text.length * 40),
+      cancelled: false,
+      speakerHint: voiceProfile?.speakersByLanguage[language],
+      audioData,
+    };
+  }
 }
 
-export const VoicePanel: React.FC<VoicePanelProps> = ({ onTranscriptSubmit }) => {
+export async function playAudioBytes(audioData: Uint8Array): Promise<void> {
+  if (audioData.byteLength === 0 || typeof Audio === 'undefined' || typeof URL === 'undefined') {
+    return;
+  }
+  const blobUrl = URL.createObjectURL(new Blob([new Uint8Array(audioData)], { type: 'audio/wav' }));
+  const audio = new Audio(blobUrl);
+  const cleanup = () => URL.revokeObjectURL(blobUrl);
+  audio.onended = cleanup;
+  audio.onerror = cleanup;
+  try {
+    await audio.play();
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
+export interface VoicePanelProps {
+  onTranscriptSubmit?: (text: string) => void;
+  agentId?: AgentId;
+  ttsProvider?: TextToSpeechProvider;
+}
+
+export const VoicePanel: React.FC<VoicePanelProps> = ({
+  onTranscriptSubmit,
+  agentId = 'jarvis',
+  ttsProvider,
+}) => {
   const controllerRef = useRef<BrowserMicController | null>(null);
   if (!controllerRef.current) {
     controllerRef.current = new BrowserMicController();
@@ -29,8 +96,9 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({ onTranscriptSubmit }) =>
 
   const sessionRef = useRef<VoiceSessionManager | null>(null);
   if (!sessionRef.current) {
-    const speech = new MockSpeechProvider();
-    sessionRef.current = new VoiceSessionManager(speech, speech);
+    const stt = new MockSpeechProvider();
+    const tts = ttsProvider ?? new BackendTtsProvider();
+    sessionRef.current = new VoiceSessionManager(stt, tts);
   }
 
   const [micState, setMicState] = useState<MicState>('idle');
@@ -54,12 +122,9 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({ onTranscriptSubmit }) =>
       const turn = await sessionRef.current!.handleUserTurn(text);
       const reply = `Routed intent: ${turn.route.intent} (${turn.activeLanguage})`;
       setResponseText(reply);
-      const ttsResult = await sessionRef.current!.speakResponse(reply, turn.activeLanguage, 'jarvis');
-      if (ttsResult.audioData && ttsResult.audioData.byteLength > 0 && typeof Audio !== 'undefined' && typeof URL !== 'undefined') {
-        const blobUrl = URL.createObjectURL(new Blob([new Uint8Array(ttsResult.audioData)], { type: 'audio/wav' }));
-        const audio = new Audio(blobUrl);
-        audio.onended = () => URL.revokeObjectURL(blobUrl);
-        await audio.play().catch(() => URL.revokeObjectURL(blobUrl));
+      const ttsResult = await sessionRef.current!.speakResponse(reply, turn.activeLanguage, agentId);
+      if (ttsResult.audioData && ttsResult.audioData.byteLength > 0) {
+        await playAudioBytes(ttsResult.audioData).catch(() => undefined);
       }
       onTranscriptSubmit?.(text);
     } finally {

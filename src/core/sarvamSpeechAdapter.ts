@@ -140,32 +140,46 @@ export class SarvamProductionAdapter implements SpeechToTextProvider, TextToSpee
     const pace = voiceProfile ? mapRateToSarvamPace(voiceProfile.rate) : 1.0;
 
     const endpoint = this.config.ttsEndpoint ?? 'https://api.sarvam.ai/text-to-speech';
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'api-subscription-key': this.config.apiKey!,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'bulbul:v4-flash',
-        language_code: language,
-        speaker,
-        pitch,
-        pace,
-        text,
-      }),
-      signal,
-    }).catch((err) => {
-      throw new SarvamProviderError('NETWORK_ERROR', (err as Error).message);
-    });
+    const chunks = chunkTextForTts(text, 2500);
+    const audioParts: Uint8Array[] = [];
+    let totalBytes = 0;
 
-    if (!res.ok) {
-      throw new SarvamProviderError(SarvamProductionAdapter.classifyHttpStatus(res.status), `HTTP ${res.status}`);
+    for (const chunk of chunks) {
+      if (signal?.aborted) {
+        return { audioBytes: 0, durationMs: 0, cancelled: true };
+      }
+
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'api-subscription-key': this.config.apiKey!,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'bulbul:v4-flash',
+          language_code: language,
+          speaker,
+          pitch,
+          pace,
+          text: chunk,
+        }),
+        signal,
+      }).catch((err) => {
+        throw new SarvamProviderError('NETWORK_ERROR', (err as Error).message);
+      });
+
+      if (!res.ok) {
+        throw new SarvamProviderError(SarvamProductionAdapter.classifyHttpStatus(res.status), `HTTP ${res.status}`);
+      }
+
+      const data = (await res.json()) as { audios?: string[] };
+      const b64 = data.audios?.[0] ?? '';
+      const part = decodeBase64Audio(b64);
+      audioParts.push(part);
+      totalBytes += part.byteLength;
     }
 
-    const data = (await res.json()) as { audios?: string[] };
-    const b64 = data.audios?.[0] ?? '';
-    const audioData = decodeBase64Audio(b64);
+    const audioData = concatUint8Arrays(audioParts, totalBytes);
     return {
       audioBytes: audioData.byteLength,
       durationMs: Math.max(200, text.length * 40),
@@ -174,6 +188,46 @@ export class SarvamProductionAdapter implements SpeechToTextProvider, TextToSpee
       audioData,
     };
   }
+}
+
+export function chunkTextForTts(text: string, maxChars = 2500): string[] {
+  if (text.length <= maxChars) return [text];
+  const sentences = text.split(/(?<=[.!?।])\s+/);
+  const chunks: string[] = [];
+  let current = '';
+
+  for (const sentence of sentences) {
+    if (sentence.length > maxChars) {
+      if (current) {
+        chunks.push(current);
+        current = '';
+      }
+      for (let i = 0; i < sentence.length; i += maxChars) {
+        chunks.push(sentence.slice(i, i + maxChars));
+      }
+      continue;
+    }
+    const candidate = current ? `${current} ${sentence}` : sentence;
+    if (candidate.length > maxChars) {
+      chunks.push(current);
+      current = sentence;
+    } else {
+      current = candidate;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+function concatUint8Arrays(parts: Uint8Array[], totalBytes: number): Uint8Array {
+  if (parts.length === 1) return parts[0];
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const part of parts) {
+    merged.set(part, offset);
+    offset += part.byteLength;
+  }
+  return merged;
 }
 
 function decodeBase64Audio(b64: string): Uint8Array {
