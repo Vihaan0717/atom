@@ -1,11 +1,15 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getAllAgents } from '../src/core/agentRegistry';
 import {
   formatAgentPersonaPrompt,
+  getAgentSpeakerForLanguage,
   getAgentVoiceProfile,
   getAllAgentVoiceProfiles,
+  mapPitchToSarvam,
+  mapRateToSarvamPace,
 } from '../src/core/agentVoiceProfiles';
-import { MockSpeechProvider, VoiceSessionManager } from '../src/core/voiceSessionManager';
+import { SarvamProductionAdapter } from '../src/core/sarvamSpeechAdapter';
+import { MockSpeechProvider, VoiceSessionManager, type TextToSpeechProvider } from '../src/core/voiceSessionManager';
 
 describe('Agent Voice Profiles & Personas', () => {
   it('assigns a distinct voice profile, tone, POV, and personality to every registered agent', () => {
@@ -70,4 +74,82 @@ describe('Agent Voice Profiles & Personas', () => {
     expect(defaultResult.speakerHint).toBeUndefined();
     expect(defaultResult.voiceProfile).toBeUndefined();
   });
+
+  it('maps pitch and rate to Sarvam ranges and selects language-aware speakers', () => {
+    expect(mapPitchToSarvam(1.0)).toBe(0);
+    expect(mapPitchToSarvam(0.5)).toBe(-0.25);
+    expect(mapPitchToSarvam(2.0)).toBe(0.5);
+    expect(mapPitchToSarvam(0.0)).toBe(-0.5);
+    expect(mapPitchToSarvam(3.0)).toBe(0.5);
+
+    expect(mapRateToSarvamPace(1.0)).toBe(1.0);
+    expect(mapRateToSarvamPace(0.2)).toBe(0.5);
+    expect(mapRateToSarvamPace(2.5)).toBe(2.0);
+
+    expect(getAgentSpeakerForLanguage('research', 'en-IN')).toBe('pavithra');
+    expect(getAgentSpeakerForLanguage('research', 'hi-IN')).toBe('anushka');
+    expect(getAgentSpeakerForLanguage('research', 'te-IN')).toBe('manisha');
+  });
+
+  it('sends exact speaker, language, pitch, pace, and fallback payload through SarvamProductionAdapter', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ audios: ['AAAA'] }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const adapter = new SarvamProductionAdapter({
+      apiKey: 'test-key-000',
+      liveEnabled: true,
+    });
+    const session = new VoiceSessionManager(new MockSpeechProvider(), adapter);
+
+    const res = await session.speakResponse('నమస్కారం', 'te-IN', 'auditor');
+    expect(res.speakerHint).toBe('amol');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(String(init.body));
+    expect(body).toEqual({
+      model: 'bulbul:v4-flash',
+      target_language_code: 'te-IN',
+      speaker: 'amol',
+      pitch: -0.06,
+      pace: 0.95,
+      inputs: ['నమస్కారం'],
+    });
+
+    await session.speakResponse('Fallback voice', 'en-IN');
+    const [, fallbackInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    const fallbackBody = JSON.parse(String(fallbackInit.body));
+    expect(fallbackBody).toEqual({
+      model: 'bulbul:v4-flash',
+      target_language_code: 'en-IN',
+      speaker: 'anushka',
+      pitch: 0,
+      pace: 1,
+      inputs: ['Fallback voice'],
+    });
+  });
+
+  it('resets isSpeaking() to false when TTS synthesis rejects', async () => {
+    const failingTts: TextToSpeechProvider = {
+      providerId: 'failing_tts',
+      async synthesize() {
+        throw new Error('TTS_DOWN');
+      },
+      async synthesizeWithProfile() {
+        throw new Error('TTS_PROFILE_DOWN');
+      },
+    };
+    const session = new VoiceSessionManager(new MockSpeechProvider(), failingTts);
+
+    await expect(session.speakResponse('Hello', 'en-IN', 'jarvis')).rejects.toThrow('TTS_PROFILE_DOWN');
+    expect(session.isSpeaking()).toBe(false);
+  });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
 });

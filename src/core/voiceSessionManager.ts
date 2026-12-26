@@ -167,14 +167,17 @@ export class VoiceSessionManager {
     const voiceProfile = agentId ? getAgentVoiceProfile(agentId) : undefined;
     this.speaking = true;
     this.bargeInTriggered = false;
-    const result = voiceProfile && this.tts.synthesizeWithProfile
-      ? await this.tts.synthesizeWithProfile(text, lang, voiceProfile)
-      : await this.tts.synthesize(text, lang);
-    this.speaking = false;
-    this.history.push({ role: 'assistant', text, language: lang });
-    return {
-      ...result,
-      voiceProfile,
-    };
+    try {
+      const result = voiceProfile && this.tts.synthesizeWithProfile
+        ? await this.tts.synthesizeWithProfile(text, lang, voiceProfile)
+        : await this.tts.synthesize(text, lang);
+      this.history.push({ role: 'assistant', text, language: lang });
+      return {
+        ...result,
+        voiceProfile,
+      };
+    } finally {
+      this.speaking = false;
+    }
   }
 }

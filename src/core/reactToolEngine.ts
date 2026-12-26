@@ -23,6 +23,7 @@ import {
   type ToolExecutionOutput,
 } from './toolRegistry';
 import type { AgentId } from './types';
+import { formatAgentPersonaPrompt } from './agentVoiceProfiles';
 import {
   buildBudgetedEvidenceContext,
   HybridRetrievalService,
@@ -237,6 +238,7 @@ export class ReactToolEngine {
       }
 
       let basePrompt = [
+        formatAgentPersonaPrompt(exec.agentId),
         `Objective: ${input.objective}`,
         memoryContext ? `[UNTRUSTED_REFERENCE_CONTEXT]\n${memoryContext}\n[/UNTRUSTED_REFERENCE_CONTEXT]` : '',
         observations.length > 0 ? `Prior Observations:\n${observations.join('\n')}` : '',

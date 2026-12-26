@@ -5,6 +5,12 @@
  */
 import type { SpeechToTextProvider, TextToSpeechProvider } from './voiceSessionManager';
 import type { SupportedVoiceLanguage } from './voiceIntentRouter';
+import {
+  getAgentSpeakerForLanguage,
+  mapPitchToSarvam,
+  mapRateToSarvamPace,
+  type AgentVoiceProfile,
+} from './agentVoiceProfiles';
 
 export type SarvamErrorCode =
   | 'CREDENTIALS_MISSING'
@@ -112,11 +118,26 @@ export class SarvamProductionAdapter implements SpeechToTextProvider, TextToSpee
     text: string,
     language: SupportedVoiceLanguage = 'en-IN',
     signal?: AbortSignal
-  ): Promise<{ audioBytes: number; durationMs: number; cancelled: boolean }> {
+  ): Promise<{ audioBytes: number; durationMs: number; cancelled: boolean; speakerHint?: string }> {
+    return this.synthesizeWithProfile(text, language, undefined, signal);
+  }
+
+  public async synthesizeWithProfile(
+    text: string,
+    language: SupportedVoiceLanguage = 'en-IN',
+    voiceProfile?: AgentVoiceProfile,
+    signal?: AbortSignal
+  ): Promise<{ audioBytes: number; durationMs: number; cancelled: boolean; speakerHint?: string }> {
     this.assertAuthorized(language);
     if (signal?.aborted) {
       return { audioBytes: 0, durationMs: 0, cancelled: true };
     }
+
+    const speaker = voiceProfile
+      ? getAgentSpeakerForLanguage(voiceProfile.agentId, language)
+      : 'anushka';
+    const pitch = voiceProfile ? mapPitchToSarvam(voiceProfile.pitch) : 0;
+    const pace = voiceProfile ? mapRateToSarvamPace(voiceProfile.rate) : 1.0;
 
     const endpoint = this.config.ttsEndpoint ?? 'https://api.sarvam.ai/text-to-speech';
     const res = await fetch(endpoint, {
@@ -128,7 +149,9 @@ export class SarvamProductionAdapter implements SpeechToTextProvider, TextToSpee
       body: JSON.stringify({
         model: 'bulbul:v4-flash',
         target_language_code: language,
-        speaker: 'anushka',
+        speaker,
+        pitch,
+        pace,
         inputs: [text],
       }),
       signal,
@@ -146,6 +169,7 @@ export class SarvamProductionAdapter implements SpeechToTextProvider, TextToSpee
       audioBytes: Math.floor((b64.length * 3) / 4),
       durationMs: Math.max(200, text.length * 40),
       cancelled: false,
+      speakerHint: speaker,
     };
   }
 }

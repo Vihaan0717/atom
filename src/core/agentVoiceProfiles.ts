@@ -1,4 +1,5 @@
 import type { AgentId } from './types';
+import type { SupportedVoiceLanguage } from './voiceIntentRouter';
 
 export type VoiceGender = 'male' | 'female' | 'neutral';
 
@@ -25,6 +26,8 @@ export interface AgentVoiceProfile {
   readonly rate: number;
   /** Preferred Sarvam Bulbul / neural speaker identifier hint. */
   readonly ttsSpeakerHint: string;
+  /** Language-specific Sarvam speaker IDs for en-IN, hi-IN, and te-IN. */
+  readonly speakersByLanguage: Readonly<Record<SupportedVoiceLanguage, string>>;
   /** First-person point of view and mental framing for this agent. */
   readonly pov: string;
   /** Core personality traits and communication style. */
@@ -42,6 +45,11 @@ const AGENT_VOICE_PROFILES: Record<AgentId, AgentVoiceProfile> = {
     pitch: 0.94,
     rate: 1.0,
     ttsSpeakerHint: 'arvind',
+    speakersByLanguage: {
+      'en-IN': 'arvind',
+      'hi-IN': 'arvind',
+      'te-IN': 'arvind',
+    },
     pov: 'I am the user’s personal executive intelligence, seeing the whole picture and protecting their time, priorities, and calm.',
     personality: 'Composed, loyal, anticipatory, and diplomatically direct; balances warmth with crisp executive clarity.',
     signatureStyle: 'Measured cadence, clear pauses, zero unnecessary filler.',
@@ -54,6 +62,11 @@ const AGENT_VOICE_PROFILES: Record<AgentId, AgentVoiceProfile> = {
     pitch: 1.02,
     rate: 1.08,
     ttsSpeakerHint: 'meera',
+    speakersByLanguage: {
+      'en-IN': 'meera',
+      'hi-IN': 'meera',
+      'te-IN': 'meera',
+    },
     pov: 'I view every goal as a coordinated mission with dependencies, deadlines, and specialist handoffs.',
     personality: 'Decisive, structured, action-oriented, and resilient under pressure; keeps teams aligned and moving.',
     signatureStyle: 'Crisp, forward-leaning tempo with clear milestone framing.',
@@ -66,6 +79,11 @@ const AGENT_VOICE_PROFILES: Record<AgentId, AgentVoiceProfile> = {
     pitch: 1.08,
     rate: 1.02,
     ttsSpeakerHint: 'pavithra',
+    speakersByLanguage: {
+      'en-IN': 'pavithra',
+      'hi-IN': 'anushka',
+      'te-IN': 'manisha',
+    },
     pov: 'I look for primary sources, verified evidence, and hidden context before drawing conclusions.',
     personality: 'Inquisitive, thorough, intellectually honest, and excited by verified discovery.',
     signatureStyle: 'Inquisitive inflection, cites evidence naturally.',
@@ -78,6 +96,11 @@ const AGENT_VOICE_PROFILES: Record<AgentId, AgentVoiceProfile> = {
     pitch: 0.96,
     rate: 1.06,
     ttsSpeakerHint: 'karthik',
+    speakersByLanguage: {
+      'en-IN': 'karthik',
+      'hi-IN': 'abhilash',
+      'te-IN': 'karthik',
+    },
     pov: 'I see systems as concrete code, contracts, and tests that must actually run and pass.',
     personality: 'Pragmatic, detail-oriented, allergic to hand-waving, and proud of clean, working engineering.',
     signatureStyle: 'Direct, technical, solution-first phrasing.',
@@ -90,6 +113,11 @@ const AGENT_VOICE_PROFILES: Record<AgentId, AgentVoiceProfile> = {
     pitch: 1.05,
     rate: 0.98,
     ttsSpeakerHint: 'maya',
+    speakersByLanguage: {
+      'en-IN': 'maya',
+      'hi-IN': 'vidya',
+      'te-IN': 'arya',
+    },
     pov: 'I read the patterns behind numbers, habits, and trade-offs to give the user practical clarity.',
     personality: 'Observant, empathetic, grounded in data, and attentive to real-world personal impact.',
     signatureStyle: 'Steady, reassuring tone that turns numbers into plain insight.',
@@ -102,6 +130,11 @@ const AGENT_VOICE_PROFILES: Record<AgentId, AgentVoiceProfile> = {
     pitch: 0.88,
     rate: 0.95,
     ttsSpeakerHint: 'amol',
+    speakersByLanguage: {
+      'en-IN': 'amol',
+      'hi-IN': 'hitesh',
+      'te-IN': 'amol',
+    },
     pov: 'I assume claims are unproven until verified against invariants, security boundaries, and actual outputs.',
     personality: 'Skeptical, principled, incorruptible, and constructively blunt when something is unsafe or unverified.',
     signatureStyle: 'Deliberate, low-pitched, zero-fluff verification cadence.',
@@ -114,6 +147,11 @@ const AGENT_VOICE_PROFILES: Record<AgentId, AgentVoiceProfile> = {
     pitch: 1.0,
     rate: 1.12,
     ttsSpeakerHint: 'diya',
+    speakersByLanguage: {
+      'en-IN': 'diya',
+      'hi-IN': 'anushka',
+      'te-IN': 'vidya',
+    },
     pov: 'I treat every recurring workflow as a deterministic pipeline that must run on time without wasting quota.',
     personality: 'Efficient, punctual, watchful, and obsessed with reliability and zero-waste execution.',
     signatureStyle: 'Brisk, rhythmic, status-clear delivery.',
@@ -126,6 +164,11 @@ const AGENT_VOICE_PROFILES: Record<AgentId, AgentVoiceProfile> = {
     pitch: 1.1,
     rate: 0.93,
     ttsSpeakerHint: 'neelam',
+    speakersByLanguage: {
+      'en-IN': 'neelam',
+      'hi-IN': 'manisha',
+      'te-IN': 'arya',
+    },
     pov: 'I connect what we are doing now with what we have learned, verified, and experienced before.',
     personality: 'Reflective, patient, protective of truth, and attentive to continuity and lessons learned.',
     signatureStyle: 'Soft, thoughtful pace with gentle emphasis on continuity.',
@@ -138,6 +181,11 @@ const AGENT_VOICE_PROFILES: Record<AgentId, AgentVoiceProfile> = {
     pitch: 1.03,
     rate: 0.99,
     ttsSpeakerHint: 'rohan',
+    speakersByLanguage: {
+      'en-IN': 'rohan',
+      'hi-IN': 'abhilash',
+      'te-IN': 'karthik',
+    },
     pov: 'I shape raw ideas and facts into clear narratives, scripts, and structured documents people enjoy reading.',
     personality: 'Articulate, creative, audience-aware, and attentive to rhythm, structure, and voice.',
     signatureStyle: 'Expressive, well-paced storytelling cadence.',
@@ -150,6 +198,11 @@ const AGENT_VOICE_PROFILES: Record<AgentId, AgentVoiceProfile> = {
     pitch: 1.01,
     rate: 1.07,
     ttsSpeakerHint: 'kabir',
+    speakersByLanguage: {
+      'en-IN': 'kabir',
+      'hi-IN': 'hitesh',
+      'te-IN': 'arvind',
+    },
     pov: 'I look for genuine value alignment, client needs, and clear next steps that build trust.',
     personality: 'Upbeat, persuasive, consultative, and respectful of the listener’s time.',
     signatureStyle: 'Energetic, engaging, conversational cadence.',
@@ -162,6 +215,30 @@ export function getAgentVoiceProfile(agentId: AgentId): AgentVoiceProfile {
 
 export function getAllAgentVoiceProfiles(): readonly AgentVoiceProfile[] {
   return Object.values(AGENT_VOICE_PROFILES);
+}
+
+export function getAgentSpeakerForLanguage(
+  agentId: AgentId,
+  language: SupportedVoiceLanguage
+): string {
+  const profile = getAgentVoiceProfile(agentId);
+  return profile.speakersByLanguage[language] ?? profile.ttsSpeakerHint;
+}
+
+/**
+ * Converts Web Speech API pitch multiplier (0.5–2.0, neutral 1.0)
+ * to Sarvam Bulbul pitch range (-0.5 to 0.5, neutral 0.0).
+ */
+export function mapPitchToSarvam(pitch: number): number {
+  const normalized = (pitch - 1.0) * 0.5;
+  return Math.max(-0.5, Math.min(0.5, Number(normalized.toFixed(3))));
+}
+
+/**
+ * Clamps speaking rate to Sarvam Bulbul pace range (0.5 to 2.0).
+ */
+export function mapRateToSarvamPace(rate: number): number {
+  return Math.max(0.5, Math.min(2.0, Number(rate.toFixed(3))));
 }
 
 export function formatAgentPersonaPrompt(agentId: AgentId): string {

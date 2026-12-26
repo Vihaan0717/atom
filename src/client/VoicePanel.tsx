@@ -54,7 +54,7 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({ onTranscriptSubmit }) =>
       const turn = await sessionRef.current!.handleUserTurn(text);
       const reply = `Routed intent: ${turn.route.intent} (${turn.activeLanguage})`;
       setResponseText(reply);
-      await sessionRef.current!.speakResponse(reply, turn.activeLanguage);
+      await sessionRef.current!.speakResponse(reply, turn.activeLanguage, 'jarvis');
       onTranscriptSubmit?.(text);
     } finally {
       setProcessing(false);
