@@ -662,5 +662,37 @@ import { MemoryApprovalAuthority, MemoryFirstRecall } from ${JSON.stringify(reca
         rmSync(dir, { recursive: true, force: true });
       }
     }, 60000);
+
+    it('prevents stale-snapshot recall and races across independent LocalFileMemoryRepository instances', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'atom-stale-'));
+      const dbPath = join(dir, 'memory.json');
+      const key = 'shared-local-key-1234';
+      try {
+        const auth = new MemoryApprovalAuthority(key);
+        const repoA = new LocalFileMemoryRepository(dbPath, 50, key);
+        const repoB = new LocalFileMemoryRepository(dbPath, 50, key);
+        const memA = new MemoryFirstRecall(repoA, auth);
+        const memB = new MemoryFirstRecall(repoB, auth);
+
+        const norm = normalizeQuery('stale check');
+        const id = `mem-${computeSimpleHash(norm)}`;
+        const t1 = await auth.issueScopedToken(OWNER_PRINCIPAL, id, 1, computeSimpleHash(`${norm}:v1`));
+        const rec = await memA.storeVerified({ query: 'stale check', answer: 'v1', approvalToken: t1 });
+        expect(rec).not.toBeNull();
+
+        // Instance B recalls v1
+        expect((await memB.recall('stale check')).answer).toBe('v1');
+
+        // Instance A supersedes v1 -> v2
+        const tRevoke = await auth.issueScopedToken(OWNER_PRINCIPAL, id, rec!.version, rec!.contentHash);
+        const sup = await memA.supersedeMemory('stale check', tRevoke, 'owner');
+        expect(sup?.verificationStatus).toBe('superseded');
+
+        // Instance B must NOT return stale v1 from its old snapshot
+        expect((await memB.recall('stale check')).hit).toBe(false);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 });

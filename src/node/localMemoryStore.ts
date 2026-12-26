@@ -4,7 +4,7 @@
  */
 
 import { createHmac } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -131,23 +131,25 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
       if (!Array.isArray(parsed)) {
         throw new Error('Memory store root is not an array.');
       }
+      const nextRecords = new Map<string, VerifiedMemoryRecord>();
       let discarded = 0;
       for (const rec of parsed) {
         if (isValidMemoryRecord(rec, this.signingKey)) {
-          this.records.delete(rec.normalizedKey);
-          this.records.set(rec.normalizedKey, rec);
+          nextRecords.delete(rec.normalizedKey);
+          nextRecords.set(rec.normalizedKey, rec);
         } else {
           discarded++;
         }
       }
-      const beforeCap = this.records.size;
-      this.enforceCapacity();
       if (discarded > 0) {
         // NEVER overwrite memory.json when HMAC/validation fails; preserve original database untouched.
         this.records.clear();
         this.lastError = `${discarded} record(s) failed integrity verification; original database preserved untouched on disk.`;
         return;
       }
+      this.records = nextRecords;
+      const beforeCap = this.records.size;
+      this.enforceCapacity();
       if (this.records.size < beforeCap) {
         this.flushToDisk();
       }
@@ -187,12 +189,50 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
     }
   }
 
+  private withFileLock<T>(fn: () => T): T {
+    const dir = dirname(this.filePath);
+    if (!existsSync(dir)) {
+      mkdirSync(dir, { recursive: true });
+    }
+    const lockPath = `${this.filePath}.lock`;
+    let fd: number | null = null;
+    for (let attempt = 0; attempt < 50; attempt++) {
+      try {
+        fd = openSync(lockPath, 'wx');
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'EEXIST' || attempt === 49) {
+          throw new Error(`Failed to acquire memory store lock at ${lockPath}.`);
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
+    }
+    try {
+      return fn();
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        if (existsSync(lockPath)) unlinkSync(lockPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   getByNormalizedKey(normalizedKey: string): VerifiedMemoryRecord | null {
+    this.loadFromDisk();
     const rec = this.records.get(normalizedKey);
     return rec ? structuredClone(rec) : null;
   }
 
-  upsert(record: VerifiedMemoryRecord): void {
+  private writeRecord(record: VerifiedMemoryRecord): void {
     if (!isValidMemoryRecord(record, this.signingKey)) {
       throw new Error('Invalid VerifiedMemoryRecord.');
     }
@@ -203,18 +243,22 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
   }
 
   insertIfAbsent(record: VerifiedMemoryRecord): boolean {
-    this.loadFromDisk();
-    if (this.records.has(record.normalizedKey)) return false;
-    this.upsert(record);
-    return true;
+    return this.withFileLock(() => {
+      this.loadFromDisk();
+      if (this.records.has(record.normalizedKey)) return false;
+      this.writeRecord(record);
+      return true;
+    });
   }
 
   upsertIfVersionMatches(record: VerifiedMemoryRecord, expectedVersion: number): boolean {
-    this.loadFromDisk();
-    const existing = this.records.get(record.normalizedKey);
-    if (!existing || existing.version !== expectedVersion) return false;
-    this.upsert(record);
-    return true;
+    return this.withFileLock(() => {
+      this.loadFromDisk();
+      const existing = this.records.get(record.normalizedKey);
+      if (!existing || existing.version !== expectedVersion) return false;
+      this.writeRecord(record);
+      return true;
+    });
   }
 
   count(): number {

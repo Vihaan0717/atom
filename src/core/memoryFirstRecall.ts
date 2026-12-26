@@ -51,7 +51,6 @@ export interface RecallResult {
 
 export interface MemoryRecallRepository {
   getByNormalizedKey(normalizedKey: string): Promise<VerifiedMemoryRecord | null> | VerifiedMemoryRecord | null;
-  upsert(record: VerifiedMemoryRecord): Promise<void> | void;
   insertIfAbsent(record: VerifiedMemoryRecord): Promise<boolean> | boolean;
   upsertIfVersionMatches(record: VerifiedMemoryRecord, expectedVersion: number): Promise<boolean> | boolean;
   count(): Promise<number> | number;
@@ -175,10 +174,6 @@ export class InMemoryRecallRepository implements MemoryRecallRepository {
 
   getByNormalizedKey(normalizedKey: string): VerifiedMemoryRecord | null {
     return this.records.get(normalizedKey) ?? null;
-  }
-
-  upsert(record: VerifiedMemoryRecord): void {
-    this.records.set(record.normalizedKey, record);
   }
 
   insertIfAbsent(record: VerifiedMemoryRecord): boolean {
