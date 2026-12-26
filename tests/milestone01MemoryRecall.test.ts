@@ -345,8 +345,10 @@ describe('Milestone 01 — Durable Memory-First Recall (Independent Validation)'
         expect(repo2.count()).toBe(0);
         expect(repo2.getStatus().ok).toBe(false);
         expect(repo2.getStatus().lastError).toMatch(/integrity verification/i);
-        // Original file on disk must NOT be overwritten
-        const diskAfter = JSON.parse(readFileSync(filePath, 'utf8')) as unknown[];
+        // Original file on disk must be preserved in quarantine backup
+        const backups = readdirSync(dir).filter((f) => f.startsWith('memory.json.corrupt.'));
+        expect(backups.length).toBe(1);
+        const diskAfter = JSON.parse(readFileSync(join(dir, backups[0]), 'utf8')) as unknown[];
         expect(diskAfter.length).toBe(1);
       } finally {
         rmSync(dir, { recursive: true, force: true });
@@ -574,12 +576,14 @@ import { MemoryApprovalAuthority, MemoryFirstRecall } from ${JSON.stringify(reca
         expect(res.hit).toBe(true);
         expect(res.answer).toBe('safe value');
 
-        // Wrong signing key must fail closed and leave memory.json untouched
+        // Wrong signing key must fail closed and preserve memory.json in quarantine backup
         const beforeWrong = readFileSync(dbPath, 'utf8');
         const wrongRepo = new LocalFileMemoryRepository(dbPath, 50, 'wrong-key-99999999');
         expect(wrongRepo.count()).toBe(0);
         expect(wrongRepo.getStatus().ok).toBe(false);
-        expect(readFileSync(dbPath, 'utf8')).toBe(beforeWrong);
+        const backups = readdirSync(dir).filter((f) => f.startsWith('memory.json.corrupt.'));
+        expect(backups.length).toBe(1);
+        expect(readFileSync(join(dir, backups[0]), 'utf8')).toBe(beforeWrong);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -714,13 +718,15 @@ import { MemoryApprovalAuthority, MemoryFirstRecall } from ${JSON.stringify(reca
         const tamperedBytes = JSON.stringify(raw);
         writeFileSync(dbPath, tamperedBytes, 'utf8');
 
-        // New candidate insertion must be blocked and original tampered bytes preserved
+        // New candidate insertion must be blocked and corrupted database quarantined with backup
         const repo2 = new LocalFileMemoryRepository(dbPath, 50, key);
         const mem2 = new MemoryFirstRecall(repo2, auth);
         const blocked = await mem2.storeCandidate({ query: 'new key', answer: 'new val' });
         expect(blocked).toBeNull();
         expect(repo2.getStatus().ok).toBe(false);
-        expect(readFileSync(dbPath, 'utf8')).toBe(tamperedBytes);
+        const backups = readdirSync(dir).filter((f) => f.startsWith('memory.json.corrupt.'));
+        expect(backups.length).toBe(1);
+        expect(readFileSync(join(dir, backups[0]), 'utf8')).toBe(tamperedBytes);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

@@ -3,7 +3,7 @@
  * runtime. Kept separate from Cloudflare Worker bundles.
  */
 
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -134,12 +134,33 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
     if (!authorizeOwnerPrincipal(principal)) {
       return false;
     }
-    if (existsSync(this.quarantinePath)) {
-      unlinkSync(this.quarantinePath);
+    return this.withFileLock(() => {
+      if (existsSync(this.quarantinePath)) {
+        unlinkSync(this.quarantinePath);
+      }
+      this.records.clear();
+      this.lastError = null;
+      return true;
+    });
+  }
+
+  private quarantineCorruptedDatabase(reason: string): void {
+    const backupPath = `${this.filePath}.corrupt.${Date.now()}`;
+    // Write quarantine marker FIRST; never swallow failure so storage cannot appear clean/empty
+    const tmpQ = `${this.quarantinePath}.tmp.${process.pid}`;
+    writeFileSync(
+      tmpQ,
+      JSON.stringify({
+        backupPath,
+        reason,
+        quarantinedAt: new Date().toISOString(),
+      }),
+      'utf8'
+    );
+    renameSync(tmpQ, this.quarantinePath);
+    if (existsSync(this.filePath)) {
+      renameSync(this.filePath, backupPath);
     }
-    this.records.clear();
-    this.lastError = null;
-    return true;
   }
 
   private loadFromDisk(allowFlushOnCap: boolean): boolean {
@@ -175,9 +196,9 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
         }
       }
       if (discarded > 0) {
-        // NEVER overwrite memory.json when HMAC/validation fails; preserve original database untouched.
         this.records.clear();
         this.lastError = `${discarded} record(s) failed integrity verification; original database preserved untouched on disk.`;
+        this.quarantineCorruptedDatabase(this.lastError);
         return false;
       }
       this.records = nextRecords;
@@ -191,26 +212,7 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
     } catch (err) {
       this.records.clear();
       this.lastError = err instanceof Error ? err.message : String(err);
-      // Preserve damaged file for inspection and write persistent quarantine marker
-      const backupPath = `${this.filePath}.corrupt.${Date.now()}`;
-      try {
-        renameSync(this.filePath, backupPath);
-      } catch {
-        // Ignore backup failure if file is locked
-      }
-      try {
-        writeFileSync(
-          this.quarantinePath,
-          JSON.stringify({
-            backupPath,
-            reason: this.lastError,
-            quarantinedAt: new Date().toISOString(),
-          }),
-          'utf8'
-        );
-      } catch {
-        // Ignore quarantine write failure
-      }
+      this.quarantineCorruptedDatabase(this.lastError);
       return false;
     }
   }
@@ -243,6 +245,7 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
       mkdirSync(dir, { recursive: true });
     }
     const lockPath = `${this.filePath}.lock`;
+    const ownerToken = randomUUID();
     const maxAttempts = Math.max(1, Math.ceil(this.lockTimeoutMs / 10));
     let fd: number | null = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -251,7 +254,7 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
         try {
           writeFileSync(
             fd,
-            JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() }),
+            JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString(), ownerToken }),
             'utf8'
           );
         } catch (writeErr) {
@@ -261,11 +264,7 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
             // ignore
           }
           fd = null;
-          try {
-            if (existsSync(lockPath)) unlinkSync(lockPath);
-          } catch {
-            // ignore
-          }
+          this.unlinkLockIfOwned(lockPath, ownerToken);
           throw writeErr;
         }
         break;
@@ -289,11 +288,19 @@ export class LocalFileMemoryRepository implements MemoryRecallRepository {
           // ignore
         }
       }
-      try {
-        if (existsSync(lockPath)) unlinkSync(lockPath);
-      } catch {
-        // ignore
+      this.unlinkLockIfOwned(lockPath, ownerToken);
+    }
+  }
+
+  private unlinkLockIfOwned(lockPath: string, ownerToken: string): void {
+    try {
+      if (!existsSync(lockPath)) return;
+      const meta = JSON.parse(readFileSync(lockPath, 'utf8')) as { ownerToken?: string };
+      if (meta.ownerToken === ownerToken) {
+        unlinkSync(lockPath);
       }
+    } catch {
+      // Never delete a lock whose ownership cannot be verified
     }
   }
 
