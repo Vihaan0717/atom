@@ -35,10 +35,12 @@ export interface ProtocolAuditEntry {
 export interface ProtocolAuditRepository {
   append(entry: ProtocolAuditEntry): Promise<void>;
   listByCorrelation(correlationId?: string): Promise<readonly ProtocolAuditEntry[]>;
+  tryAcknowledge(messageId: string, receiverAgent: AgentId, acknowledgedAt: string): Promise<boolean>;
 }
 
 export class InMemoryProtocolAuditRepository implements ProtocolAuditRepository {
   private readonly entries: ProtocolAuditEntry[] = [];
+  private readonly acknowledged = new Set<string>();
 
   async append(entry: ProtocolAuditEntry): Promise<void> {
     this.entries.push(Object.freeze({ ...entry }));
@@ -50,6 +52,87 @@ export class InMemoryProtocolAuditRepository implements ProtocolAuditRepository 
       : this.entries;
     return filtered.map((e) => Object.freeze({ ...e }));
   }
+
+  async tryAcknowledge(messageId: string): Promise<boolean> {
+    if (this.acknowledged.has(messageId)) return false;
+    this.acknowledged.add(messageId);
+    return true;
+  }
+}
+
+export class D1ProtocolAuditRepository implements ProtocolAuditRepository {
+  constructor(private readonly db: D1Database) {}
+
+  async append(entry: ProtocolAuditEntry): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO protocol_audit_log (audit_id, message_id, correlation_id, sender_agent, receiver_agent, action, reason, timestamp)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        entry.auditId,
+        entry.messageId,
+        entry.correlationId,
+        entry.senderAgent,
+        entry.receiverAgent,
+        entry.action,
+        entry.reason ?? null,
+        entry.timestamp
+      )
+      .run();
+  }
+
+  async listByCorrelation(correlationId?: string): Promise<readonly ProtocolAuditEntry[]> {
+    const stmt = correlationId
+      ? this.db
+          .prepare(
+            `SELECT audit_id, message_id, correlation_id, sender_agent, receiver_agent, action, reason, timestamp
+             FROM protocol_audit_log WHERE correlation_id = ? ORDER BY timestamp ASC`
+          )
+          .bind(correlationId)
+      : this.db.prepare(
+          `SELECT audit_id, message_id, correlation_id, sender_agent, receiver_agent, action, reason, timestamp
+           FROM protocol_audit_log ORDER BY timestamp ASC`
+        );
+    const res = await stmt.all<Record<string, unknown>>();
+    return (res.results ?? []).map((row) =>
+      Object.freeze({
+        auditId: String(row.audit_id),
+        messageId: String(row.message_id),
+        correlationId: String(row.correlation_id),
+        senderAgent: String(row.sender_agent) as AgentId,
+        receiverAgent: String(row.receiver_agent) as AgentId,
+        action: String(row.action) as ProtocolAuditEntry['action'],
+        reason: row.reason ? String(row.reason) : undefined,
+        timestamp: String(row.timestamp),
+      })
+    );
+  }
+
+  async tryAcknowledge(messageId: string, receiverAgent: AgentId, acknowledgedAt: string): Promise<boolean> {
+    const res = await this.db
+      .prepare(
+        `INSERT OR IGNORE INTO protocol_acknowledgements (message_id, receiver_agent, acknowledged_at)
+         VALUES (?, ?, ?)`
+      )
+      .bind(messageId, receiverAgent, acknowledgedAt)
+      .run();
+    return (res.meta?.changes ?? 0) === 1;
+  }
+}
+
+export function resolveProtocolSecret(env: {
+  AEGIS_ENV?: string;
+  AGENT_PROTOCOL_SECRET?: string;
+}): string {
+  const secret = env.AGENT_PROTOCOL_SECRET?.trim();
+  if (env.AEGIS_ENV === 'production') {
+    if (!secret || secret.length < 32) {
+      throw new Error('BLOCKED_CONFIGURATION: AGENT_PROTOCOL_SECRET (min 32 chars) is required in production.');
+    }
+    return secret;
+  }
+  return secret && secret.length >= 16 ? secret : 'aegis-dev-protocol-secret';
 }
 
 export function discoverAgentsByCapability(capability: string): readonly AgentDefinition[] {
@@ -261,14 +344,16 @@ export interface SendDelegationInput {
 }
 
 export class InterAgentProtocolRouter {
-  private readonly acknowledgedIds = new Set<string>();
-
   constructor(
     private readonly bus: AgentCommunicationBus,
     private readonly secret: string,
     private readonly auditRepo: ProtocolAuditRepository = new InMemoryProtocolAuditRepository(),
     private readonly contextAuthority: AgentContextAuthority = new AgentContextAuthority()
-  ) {}
+  ) {
+    if (!secret || secret.trim().length < 16) {
+      throw new Error('BLOCKED_CONFIGURATION: InterAgentProtocolRouter requires a valid signing secret.');
+    }
+  }
 
   async sendDelegationFromContext(
     ctx: AgentExecutionContext,
@@ -376,10 +461,6 @@ export class InterAgentProtocolRouter {
       return { ok: false, reason };
     }
 
-    if (this.acknowledgedIds.has(envelope.messageId)) {
-      return { ok: false, reason: `Message '${envelope.messageId}' was already acknowledged.` };
-    }
-
     const verified = await verifyEnvelope(envelope, this.secret, nowMs);
     if (!verified.valid) {
       await this.recordAudit(
@@ -393,7 +474,15 @@ export class InterAgentProtocolRouter {
       return { ok: false, reason: verified.reason };
     }
 
-    this.acknowledgedIds.add(envelope.messageId);
+    const acquired = await this.auditRepo.tryAcknowledge(
+      envelope.messageId,
+      receiverAgent,
+      new Date(nowMs).toISOString()
+    );
+    if (!acquired) {
+      return { ok: false, reason: `Message '${envelope.messageId}' was already acknowledged.` };
+    }
+
     await this.recordAudit(envelope.messageId, envelope.correlationId, envelope.senderAgent, receiverAgent, 'acknowledged');
     return { ok: true };
   }

@@ -1,8 +1,10 @@
 import { AgentCommunicationBus } from '../core/agentBus';
 import {
   AgentContextAuthority,
+  D1ProtocolAuditRepository,
   InMemoryProtocolAuditRepository,
   InterAgentProtocolRouter,
+  resolveProtocolSecret,
 } from '../core/interAgentProtocol';
 import { D1MemoryRecallRepository } from '../core/d1MemoryRecallRepository';
 import { MemoryApprovalAuthority, MemoryFirstRecall } from '../core/memoryFirstRecall';
@@ -281,22 +283,19 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
 
   const repos = getRepositories(env);
   const bus = new AgentCommunicationBus(repos.messages);
-  const isProdProtocol = env.AEGIS_ENV === 'production';
-  const protocolSecret = env.AGENT_PROTOCOL_SECRET?.trim();
-  if (isProdProtocol && (!protocolSecret || protocolSecret.length < 16)) {
+  let protocolSecret: string;
+  try {
+    protocolSecret = resolveProtocolSecret(env);
+  } catch (err) {
     if (path === '/api/jarvis/command' || /^\/api\/tasks\/[^/]+\/retry$/.test(path)) {
-      return json(
-        { error: 'BLOCKED_CONFIGURATION: AGENT_PROTOCOL_SECRET (min 16 chars) is required in production.' },
-        503
-      );
+      return json({ error: (err as Error).message }, 503);
     }
+    protocolSecret = '';
   }
-  const protocolRouter = new InterAgentProtocolRouter(
-    bus,
-    protocolSecret || 'aegis-dev-protocol-secret',
-    memProtocolAuditRepo,
-    protocolContextAuthority
-  );
+  const protocolAuditRepo = env.DB ? new D1ProtocolAuditRepository(env.DB) : memProtocolAuditRepo;
+  const protocolRouter = protocolSecret
+    ? new InterAgentProtocolRouter(bus, protocolSecret, protocolAuditRepo, protocolContextAuthority)
+    : undefined;
 
   if (path === '/api/agents' && request.method === 'GET') {
     return json({ agents: getAllAgents() });

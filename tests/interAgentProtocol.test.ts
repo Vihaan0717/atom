@@ -4,10 +4,12 @@ import { InMemoryAgentMessageRepository } from '../src/core/repositories';
 import {
   AgentContextAuthority,
   canAgentAcceptDelegation,
+  D1ProtocolAuditRepository,
   discoverAgentsByCapability,
   InMemoryProtocolAuditRepository,
   InterAgentProtocolRouter,
   reconstructEnvelopeFromRecord,
+  resolveProtocolSecret,
   verifyEnvelope,
 } from '../src/core/interAgentProtocol';
 import { handleRequest } from '../src/worker/index';
@@ -182,5 +184,110 @@ describe('Milestone 02.0.2 — Protocol Security & Delivery Integrity', () => {
       /Protocol delegation rejected/
     );
     expect(ai.generate).not.toHaveBeenCalled();
+  });
+
+  it('refuses production protocol initialization without 32+ char AGENT_PROTOCOL_SECRET', () => {
+    expect(() => resolveProtocolSecret({ AEGIS_ENV: 'production' })).toThrow(/BLOCKED_CONFIGURATION/);
+    expect(() => resolveProtocolSecret({ AEGIS_ENV: 'production', AGENT_PROTOCOL_SECRET: 'too-short' })).toThrow(
+      /BLOCKED_CONFIGURATION/
+    );
+    expect(() => new InterAgentProtocolRouter(new AgentCommunicationBus(new InMemoryAgentMessageRepository()), 'short')).toThrow(
+      /BLOCKED_CONFIGURATION/
+    );
+  });
+
+  it('serializes concurrent acknowledgements and persists audit/ack across D1ProtocolAuditRepository instances', async () => {
+    const auditRows: Array<Record<string, unknown>> = [];
+    const ackSet = new Set<string>();
+    const fakeD1 = {
+      prepare(sql: string) {
+        return {
+          bind(...args: unknown[]) {
+            return {
+              async run() {
+                if (sql.includes('INSERT INTO protocol_audit_log')) {
+                  auditRows.push({
+                    audit_id: args[0],
+                    message_id: args[1],
+                    correlation_id: args[2],
+                    sender_agent: args[3],
+                    receiver_agent: args[4],
+                    action: args[5],
+                    reason: args[6],
+                    timestamp: args[7],
+                  });
+                  return { meta: { changes: 1 } };
+                }
+                if (sql.includes('INSERT OR IGNORE INTO protocol_acknowledgements')) {
+                  const msgId = String(args[0]);
+                  if (ackSet.has(msgId)) return { meta: { changes: 0 } };
+                  ackSet.add(msgId);
+                  return { meta: { changes: 1 } };
+                }
+                return { meta: { changes: 0 } };
+              },
+              async all() {
+                if (sql.includes('WHERE correlation_id = ?')) {
+                  return { results: auditRows.filter((r) => r.correlation_id === args[0]) };
+                }
+                return { results: auditRows };
+              },
+            };
+          },
+          async all() {
+            return { results: auditRows };
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    const repo = new InMemoryAgentMessageRepository();
+    const bus = new AgentCommunicationBus(repo);
+    const authority = new AgentContextAuthority();
+    const d1Audit1 = new D1ProtocolAuditRepository(fakeD1);
+    const router1 = new InterAgentProtocolRouter(bus, SECRET, d1Audit1, authority);
+
+    const res = await router1.sendDelegationFromContext(authority.issueContext('commander'), {
+      taskId: 'task-d1',
+      workflowId: 'wf-d1',
+      receiverAgent: 'developer',
+      messageType: 'task.assigned',
+      payload: { target: 'd1' },
+      correlationId: 'corr-d1',
+    });
+    expect(res.accepted).toBe(true);
+
+    // Simulate new isolate/router instance reading from the same D1
+    const d1Audit2 = new D1ProtocolAuditRepository(fakeD1);
+    const router2 = new InterAgentProtocolRouter(bus, SECRET, d1Audit2, authority);
+    const devCtx = authority.issueContext('developer');
+
+    const [ack1, ack2] = await Promise.all([
+      router2.acknowledgeWithContext(devCtx, res.envelope!),
+      router2.acknowledgeWithContext(devCtx, res.envelope!),
+    ]);
+    expect([ack1.ok, ack2.ok].filter(Boolean).length).toBe(1);
+
+    const trail = await router2.getAuditTrail('corr-d1');
+    expect(trail.map((e) => e.action)).toEqual(['dispatched', 'acknowledged']);
+  });
+
+  it('does not silently report accepted: true when audit persistence fails', async () => {
+    const repo = new InMemoryAgentMessageRepository();
+    const bus = new AgentCommunicationBus(repo);
+    const authority = new AgentContextAuthority();
+    const failingAuditRepo = new InMemoryProtocolAuditRepository();
+    vi.spyOn(failingAuditRepo, 'append').mockRejectedValue(new Error('D1_WRITE_FAILED'));
+
+    const router = new InterAgentProtocolRouter(bus, SECRET, failingAuditRepo, authority);
+    await expect(
+      router.sendDelegationFromContext(authority.issueContext('jarvis'), {
+        taskId: 'task-fail-audit',
+        workflowId: 'wf-fail-audit',
+        receiverAgent: 'research',
+        messageType: 'task.assigned',
+        payload: { query: 'test' },
+      })
+    ).rejects.toThrow('D1_WRITE_FAILED');
   });
 });
