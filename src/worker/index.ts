@@ -1,5 +1,9 @@
 import { AgentCommunicationBus } from '../core/agentBus';
-import { InterAgentProtocolRouter } from '../core/interAgentProtocol';
+import {
+  AgentContextAuthority,
+  InMemoryProtocolAuditRepository,
+  InterAgentProtocolRouter,
+} from '../core/interAgentProtocol';
 import { D1MemoryRecallRepository } from '../core/d1MemoryRecallRepository';
 import { MemoryApprovalAuthority, MemoryFirstRecall } from '../core/memoryFirstRecall';
 import { TrustedOwnerApprovalGateway } from '../core/ownerApprovalGateway';
@@ -121,6 +125,7 @@ export interface Env {
   GEMINI_MODEL?: string;
   SARVAM_API_KEY?: string;
   VOICE_LIVE_PROVIDER_TESTS?: string;
+  AGENT_PROTOCOL_SECRET?: string;
 }
 
 const memQuotaRepo = new InMemoryQuotaRepository();
@@ -130,6 +135,8 @@ const memTaskLifecycleRepo = new InMemoryTaskLifecycleRepository();
 const memBrowserObsRepo = new InMemoryBrowserObservationRepository();
 const memEvalRepo = new InMemoryEvaluationRepository();
 const memKnowledgeRepo = new InMemoryKnowledgeMemoryRepository();
+const memProtocolAuditRepo = new InMemoryProtocolAuditRepository();
+const protocolContextAuthority = new AgentContextAuthority();
 const cap03ToolRegistry = new Cap03ToolRegistry();
 const quotaGuard = new QuotaGuard(50_000, memQuotaRepo);
 const securityGateway = new SecurityGateway();
@@ -274,7 +281,22 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
 
   const repos = getRepositories(env);
   const bus = new AgentCommunicationBus(repos.messages);
-  const protocolRouter = new InterAgentProtocolRouter(bus, env.MEMORY_APPROVAL_SECRET ?? 'aegis-dev-protocol-secret');
+  const isProdProtocol = env.AEGIS_ENV === 'production';
+  const protocolSecret = env.AGENT_PROTOCOL_SECRET?.trim();
+  if (isProdProtocol && (!protocolSecret || protocolSecret.length < 16)) {
+    if (path === '/api/jarvis/command' || /^\/api\/tasks\/[^/]+\/retry$/.test(path)) {
+      return json(
+        { error: 'BLOCKED_CONFIGURATION: AGENT_PROTOCOL_SECRET (min 16 chars) is required in production.' },
+        503
+      );
+    }
+  }
+  const protocolRouter = new InterAgentProtocolRouter(
+    bus,
+    protocolSecret || 'aegis-dev-protocol-secret',
+    memProtocolAuditRepo,
+    protocolContextAuthority
+  );
 
   if (path === '/api/agents' && request.method === 'GET') {
     return json({ agents: getAllAgents() });
@@ -337,6 +359,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
       repos.decisions,
       reqSkillRouter,
       protocolRouter,
+      protocolContextAuthority,
     );
     const result = await orchestrator.execute(existing.description);
     return json(result, 200);
@@ -372,6 +395,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
       repos.decisions,
       reqSkillRouter,
       protocolRouter,
+      protocolContextAuthority,
     );
     const upstreamTaskIds = Array.isArray(body.upstreamTaskIds)
       ? body.upstreamTaskIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)

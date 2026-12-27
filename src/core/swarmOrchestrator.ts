@@ -1,5 +1,5 @@
 import type { AgentCommunicationBus } from './agentBus';
-import type { InterAgentProtocolRouter } from './interAgentProtocol';
+import { AgentContextAuthority, type InterAgentProtocolRouter } from './interAgentProtocol';
 import type { AIProviderAdapter } from './aiAdapter';
 import type { CommanderService } from './commanderService';
 import type {
@@ -38,6 +38,7 @@ export class SwarmOrchestrator {
     private readonly decisions: DecisionRepository,
     private readonly skillRouter?: JarvisSkillRouter,
     private readonly protocolRouter?: InterAgentProtocolRouter,
+    private readonly contextAuthority: AgentContextAuthority = new AgentContextAuthority(),
   ) {}
 
   async execute(
@@ -112,8 +113,9 @@ export class SwarmOrchestrator {
       if (step.agentId === 'auditor') continue;
 
       if (this.protocolRouter) {
-        await this.protocolRouter.sendDelegationFromContext(
-          { agentId: 'commander', authenticated: true },
+        const commanderCtx = this.contextAuthority.issueContext('commander');
+        const delegation = await this.protocolRouter.sendDelegationFromContext(
+          commanderCtx,
           {
             taskId,
             workflowId,
@@ -123,6 +125,9 @@ export class SwarmOrchestrator {
             idempotencyKey: `${workflowId}:commander:${step.agentId}:step-${step.step}`,
           }
         );
+        if (!delegation.accepted) {
+          throw new Error(`Protocol delegation rejected for '${step.agentId}': ${delegation.reason ?? 'unknown error'}`);
+        }
       } else {
         await this.bus.dispatch({
           taskId,
