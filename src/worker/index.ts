@@ -1628,6 +1628,57 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
     return json({ routeResult }, 200);
   }
 
+  if (path === '/api/voice/tts' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      text?: string;
+      language?: 'en-IN' | 'te-IN' | 'hi-IN';
+      agentId?: string;
+    };
+
+    if (!body.text || typeof body.text !== 'string' || !body.text.trim()) {
+      return json({ error: 'Text is required for TTS synthesis.' }, 400);
+    }
+
+    const language = body.language ?? 'en-IN';
+    const envRecord = env as unknown as Record<string, string | undefined>;
+    const { SarvamProductionAdapter, SarvamProviderError } = await import('../core/sarvamSpeechAdapter');
+    const { getAgentVoiceProfile } = await import('../core/agentVoiceProfiles');
+
+    const voiceProfile = body.agentId
+      ? getAgentVoiceProfile(body.agentId as Parameters<typeof getAgentVoiceProfile>[0])
+      : undefined;
+
+    const adapter = new SarvamProductionAdapter({
+      apiKey: envRecord.SARVAM_API_KEY,
+      liveEnabled: envRecord.VOICE_LIVE_PROVIDER_TESTS === 'true',
+    });
+
+    try {
+      const result = await adapter.synthesizeWithProfile(body.text, language, voiceProfile);
+      const audioBytes = result.audioData ? new Uint8Array(result.audioData) : new Uint8Array(0);
+      return new Response(audioBytes, {
+        status: 200,
+        headers: {
+          'Content-Type': 'audio/wav',
+          'X-AEGIS-Speaker': result.speakerHint ?? '',
+        },
+      });
+    } catch (err) {
+      if (err instanceof SarvamProviderError) {
+        const status =
+          err.code === 'CREDENTIALS_MISSING' || err.code === 'LIVE_PROVIDER_DISABLED'
+            ? 503
+            : err.code === 'AUTH_FAILED'
+              ? 401
+              : err.code === 'RATE_LIMITED'
+                ? 429
+                : 502;
+        return json({ error: err.message, code: err.code }, status);
+      }
+      return json({ error: (err as Error).message }, 500);
+    }
+  }
+
   if (path === '/api/places/search' && request.method === 'POST') {
     const body = (await request.json().catch(() => ({}))) as {
       query: string;
