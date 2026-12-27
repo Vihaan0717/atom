@@ -290,9 +290,15 @@ export class VoiceIntentRouter {
     if (teluguChars > 0 && teluguChars >= devanagariChars) return 'te-IN';
     if (devanagariChars > 0) return 'hi-IN';
 
-    // Romanized Telugu/Hindi cues
+    // Romanized Telugu/Hindi cues (including Hyderabad-style Telugu-English code-switching)
     const lower = text.toLowerCase();
-    if (/\b(daggara|cheppu|kavale|unnaya|babu|evaru|emi|chey|chudu|ammaki|anna|akka)\b/.test(lower)) return 'te-IN';
+    if (
+      /\b(daggara|cheppu|kavale|kavali|unnaya|babu|evaru|emi|enti|ela|ekkada|chey|cheyyi|cheyandi|chesko|chudu|ammaki|anna|akka|undi|ledu|manchi|pettu|pampu)\b/.test(
+        lower
+      )
+    ) {
+      return 'te-IN';
+    }
     if (/\b(kaha|bhaiya|karo|batao|kripya|pass|hai|chahiye|dekho|kaisa|kitna)\b/.test(lower)) return 'hi-IN';
 
     return contextLanguage || 'en-IN';

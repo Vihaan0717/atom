@@ -249,13 +249,22 @@ export function mapRateToSarvamPace(rate: number): number {
   return Math.max(0.5, Math.min(2.0, Number(rate.toFixed(3))));
 }
 
-export function formatAgentPersonaPrompt(agentId: AgentId): string {
+export function formatAgentPersonaPrompt(
+  agentId: AgentId,
+  language?: SupportedVoiceLanguage
+): string {
   const profile = getAgentVoiceProfile(agentId);
-  return [
+  const lines = [
     `Agent: ${profile.displayName} (${profile.agentId})`,
     `Voice: ${profile.gender}, ${profile.tone} (pitch=${profile.pitch}, rate=${profile.rate}, speaker=${profile.ttsSpeakerHint})`,
     `POV: ${profile.pov}`,
     `Personality: ${profile.personality}`,
     `Delivery: ${profile.signatureStyle}`,
-  ].join('\n');
+  ];
+  if (language === 'te-IN') {
+    lines.push(
+      'Telugu Style: Speak in simple, modern, everyday spoken Telugu (casual/Hyderabad style), not literary or textbook Telugu. Keep sentences short, friendly, and natural, and use familiar English technical words naturally where appropriate.'
+    );
+  }
+  return lines.join('\n');
 }
