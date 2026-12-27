@@ -292,6 +292,14 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
     }
     protocolSecret = '';
   }
+  if (env.AEGIS_ENV === 'production' && !env.DB) {
+    if (path === '/api/jarvis/command' || /^\/api\/tasks\/[^/]+\/retry$/.test(path)) {
+      return json(
+        { error: 'BLOCKED_CONFIGURATION: D1 database (DB) is required for durable protocol auditing in production.' },
+        503
+      );
+    }
+  }
   const protocolAuditRepo = env.DB ? new D1ProtocolAuditRepository(env.DB) : memProtocolAuditRepo;
   const protocolRouter = protocolSecret
     ? new InterAgentProtocolRouter(bus, protocolSecret, protocolAuditRepo, protocolContextAuthority)

@@ -36,6 +36,7 @@ export interface ProtocolAuditRepository {
   append(entry: ProtocolAuditEntry): Promise<void>;
   listByCorrelation(correlationId?: string): Promise<readonly ProtocolAuditEntry[]>;
   tryAcknowledge(messageId: string, receiverAgent: AgentId, acknowledgedAt: string): Promise<boolean>;
+  hasAcknowledgedAudit(messageId: string): Promise<boolean>;
 }
 
 export class InMemoryProtocolAuditRepository implements ProtocolAuditRepository {
@@ -57,6 +58,10 @@ export class InMemoryProtocolAuditRepository implements ProtocolAuditRepository 
     if (this.acknowledged.has(messageId)) return false;
     this.acknowledged.add(messageId);
     return true;
+  }
+
+  async hasAcknowledgedAudit(messageId: string): Promise<boolean> {
+    return this.entries.some((e) => e.messageId === messageId && e.action === 'acknowledged');
   }
 }
 
@@ -118,6 +123,16 @@ export class D1ProtocolAuditRepository implements ProtocolAuditRepository {
       .bind(messageId, receiverAgent, acknowledgedAt)
       .run();
     return (res.meta?.changes ?? 0) === 1;
+  }
+
+  async hasAcknowledgedAudit(messageId: string): Promise<boolean> {
+    const res = await this.db
+      .prepare(
+        `SELECT audit_id FROM protocol_audit_log WHERE message_id = ? AND action = 'acknowledged' LIMIT 1`
+      )
+      .bind(messageId)
+      .all<Record<string, unknown>>();
+    return (res.results?.length ?? 0) > 0;
   }
 }
 
@@ -480,6 +495,17 @@ export class InterAgentProtocolRouter {
       new Date(nowMs).toISOString()
     );
     if (!acquired) {
+      const hasAudit = await this.auditRepo.hasAcknowledgedAudit(envelope.messageId);
+      if (!hasAudit) {
+        await this.recordAudit(
+          envelope.messageId,
+          envelope.correlationId,
+          envelope.senderAgent,
+          receiverAgent,
+          'acknowledged',
+          'recovered_missing_audit'
+        );
+      }
       return { ok: false, reason: `Message '${envelope.messageId}' was already acknowledged.` };
     }
 

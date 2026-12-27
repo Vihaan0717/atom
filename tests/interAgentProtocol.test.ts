@@ -290,4 +290,123 @@ describe('Milestone 02.0.2 — Protocol Security & Delivery Integrity', () => {
       })
     ).rejects.toThrow('D1_WRITE_FAILED');
   });
+
+  it('recovers missing acknowledgement audit record on retry after audit append failure', async () => {
+    const repo = new InMemoryAgentMessageRepository();
+    const bus = new AgentCommunicationBus(repo);
+    const auditRepo = new InMemoryProtocolAuditRepository();
+    const authority = new AgentContextAuthority();
+    const router = new InterAgentProtocolRouter(bus, SECRET, auditRepo, authority);
+
+    const res = await router.sendDelegationFromContext(authority.issueContext('commander'), {
+      taskId: 'task-recover',
+      workflowId: 'wf-recover',
+      receiverAgent: 'developer',
+      messageType: 'task.assigned',
+      payload: { step: 1 },
+      correlationId: 'corr-recover',
+    });
+    expect(res.accepted).toBe(true);
+
+    const devCtx = authority.issueContext('developer');
+    const appendSpy = vi.spyOn(auditRepo, 'append').mockRejectedValueOnce(new Error('TRANSIENT_AUDIT_ERR'));
+
+    await expect(router.acknowledgeWithContext(devCtx, res.envelope!)).rejects.toThrow('TRANSIENT_AUDIT_ERR');
+    appendSpy.mockRestore();
+
+    // Retry detects ack row exists without audit row and recovers the missing audit record
+    const retryAck = await router.acknowledgeWithContext(devCtx, res.envelope!);
+    expect(retryAck.ok).toBe(false);
+
+    const trail = await router.getAuditTrail('corr-recover');
+    expect(trail.map((e) => e.action)).toEqual(['dispatched', 'acknowledged']);
+    expect(trail[1].reason).toBe('recovered_missing_audit');
+  });
+
+  it('fails closed in production Worker when DB is missing even with valid AGENT_PROTOCOL_SECRET', async () => {
+    const res = await handleRequest(
+      new Request('http://localhost/api/jarvis/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-aegis-dev-user': 'local-owner' },
+        body: JSON.stringify({ prompt: 'Hello' }),
+      }),
+      {
+        AEGIS_ENV: 'production',
+        AUTH_MODE: 'development',
+        AGENT_PROTOCOL_SECRET: SECRET,
+      }
+    );
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toContain('D1 database (DB) is required');
+  });
+
+  it('applies 0014 migration on real SQLite and enforces unique ack + durable audit', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const { DatabaseSync } = await import('node:sqlite');
+
+    const db = new DatabaseSync(':memory:');
+    const migrationSql = readFileSync(
+      resolve(process.cwd(), 'migrations/0014_protocol_audit_and_acknowledgements.sql'),
+      'utf8'
+    );
+    db.exec(migrationSql);
+
+    const sqliteD1 = {
+      prepare(sql: string) {
+        return {
+          bind(...args: unknown[]) {
+            return {
+              async run() {
+                const info = db.prepare(sql).run(...(args as never[]));
+                return { meta: { changes: Number(info.changes ?? 0) } };
+              },
+              async all() {
+                const rows = db.prepare(sql).all(...(args as never[]));
+                return { results: rows };
+              },
+            };
+          },
+          async all() {
+            const rows = db.prepare(sql).all();
+            return { results: rows };
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    const repo = new InMemoryAgentMessageRepository();
+    const bus = new AgentCommunicationBus(repo);
+    const authority = new AgentContextAuthority();
+
+    const routerA = new InterAgentProtocolRouter(bus, SECRET, new D1ProtocolAuditRepository(sqliteD1), authority);
+    const res = await routerA.sendDelegationFromContext(authority.issueContext('commander'), {
+      taskId: 'task-sqlite',
+      workflowId: 'wf-sqlite',
+      receiverAgent: 'developer',
+      messageType: 'task.assigned',
+      payload: { target: 'sqlite' },
+      correlationId: 'corr-sqlite',
+    });
+    expect(res.accepted).toBe(true);
+
+    const routerB = new InterAgentProtocolRouter(bus, SECRET, new D1ProtocolAuditRepository(sqliteD1), authority);
+    const routerC = new InterAgentProtocolRouter(bus, SECRET, new D1ProtocolAuditRepository(sqliteD1), authority);
+    const devCtx = authority.issueContext('developer');
+
+    const [a, b] = await Promise.all([
+      routerB.acknowledgeWithContext(devCtx, res.envelope!),
+      routerC.acknowledgeWithContext(devCtx, res.envelope!),
+    ]);
+    expect([a.ok, b.ok].filter(Boolean).length).toBe(1);
+
+    const ackCountRow = db.prepare('SELECT COUNT(*) AS cnt FROM protocol_acknowledgements').get() as { cnt: number };
+    expect(ackCountRow.cnt).toBe(1);
+
+    const freshAuditRepo = new D1ProtocolAuditRepository(sqliteD1);
+    const persistedTrail = await freshAuditRepo.listByCorrelation('corr-sqlite');
+    expect(persistedTrail.map((e) => e.action)).toEqual(['dispatched', 'acknowledged']);
+    db.close();
+  });
 });
