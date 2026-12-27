@@ -254,7 +254,8 @@ export function mergeWavChunks(parts: Uint8Array[]): Uint8Array {
   }
 
   const headerTemplate = parts[0].slice(0, first.dataOffset);
-  const merged = new Uint8Array(headerTemplate.byteLength + totalDataBytes);
+  const padByte = totalDataBytes % 2;
+  const merged = new Uint8Array(headerTemplate.byteLength + totalDataBytes + padByte);
   merged.set(headerTemplate, 0);
   let offset = headerTemplate.byteLength;
   for (const chunk of parsed) {
@@ -331,6 +332,9 @@ function parseWavChunk(buf: Uint8Array, index: number): ParsedWav {
       }
       fmt = { audioFormat, numChannels, sampleRate, bitsPerSample, blockAlign, byteRate };
     } else if (id === 'data') {
+      if (!fmt) {
+        throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} has data subchunk before fmt.`);
+      }
       if (pcmData) {
         throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} has duplicate data subchunk.`);
       }
@@ -342,6 +346,10 @@ function parseWavChunk(buf: Uint8Array, index: number): ParsedWav {
       throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} has incomplete padding byte.`);
     }
     offset = nextOffset;
+  }
+
+  if (offset !== buf.byteLength) {
+    throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} has trailing malformed bytes.`);
   }
 
   if (!fmt || dataOffset < 0 || !pcmData) {

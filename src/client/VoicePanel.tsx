@@ -42,16 +42,24 @@ export class BackendTtsProvider implements TextToSpeechProvider {
     if (signal?.aborted) {
       return { audioBytes: 0, durationMs: 0, cancelled: true };
     }
-    const res = await fetch(this.endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text,
-        language,
-        agentId: voiceProfile?.agentId,
-      }),
-      signal,
-    });
+    let res: Response;
+    try {
+      res = await fetch(this.endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text,
+          language,
+          agentId: voiceProfile?.agentId,
+        }),
+        signal,
+      });
+    } catch (err) {
+      if (signal?.aborted || (err as Error).name === 'AbortError') {
+        return { audioBytes: 0, durationMs: 0, cancelled: true };
+      }
+      throw err;
+    }
     if (!res.ok) {
       throw new Error(`TTS backend error: HTTP ${res.status}`);
     }

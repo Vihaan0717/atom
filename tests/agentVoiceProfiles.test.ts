@@ -506,7 +506,8 @@ describe('Agent Voice Profiles & Personas', () => {
 
     const pending = session.speakResponse('Hello', 'en-IN', 'jarvis', ac.signal);
     ac.abort();
-    await expect(pending).rejects.toThrow('Aborted');
+    const cancelledResult = await pending;
+    expect(cancelledResult.cancelled).toBe(true);
     expect(capturedSignal?.aborted).toBe(true);
     expect(session.isSpeaking()).toBe(false);
 
@@ -581,6 +582,89 @@ describe('Agent Voice Profiles & Personas', () => {
 
     const misalignedPcm = makeWav(3);
     expect(() => mergeWavChunks([misalignedPcm])).toThrow(/incomplete padding byte|blockAlign/);
+  });
+
+  it('cancels an in-flight upstream Sarvam fetch when the live Worker request aborts', async () => {
+    let upstreamSignal: AbortSignal | undefined;
+    const upstreamFetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      upstreamSignal = init?.signal ?? undefined;
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      });
+    });
+    vi.stubGlobal('fetch', upstreamFetch);
+
+    const liveController = new AbortController();
+    const resPromise = handleRequest(
+      new Request('http://localhost/api/voice/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-aegis-dev-user': 'local-owner' },
+        body: JSON.stringify({ text: 'Hello', language: 'en-IN', agentId: 'jarvis' }),
+        signal: liveController.signal,
+      }),
+      {
+        AEGIS_ENV: 'development',
+        AUTH_MODE: 'development',
+        SARVAM_API_KEY: 'test-key-000',
+        VOICE_LIVE_PROVIDER_TESTS: 'true',
+      }
+    );
+
+    await new Promise((r) => setTimeout(r, 10));
+    liveController.abort();
+    const res = await resPromise;
+    expect(res.status).toBe(499);
+    expect(upstreamSignal?.aborted).toBe(true);
+  });
+
+  it('rejects trailing malformed WAV bytes, data-before-fmt, and merges odd-sized PCM with padding', () => {
+    const make8BitWav = (pcm: number[]) => {
+      const pad = pcm.length % 2;
+      const buf = new Uint8Array(44 + pcm.length + pad);
+      const view = new DataView(buf.buffer);
+      buf.set([0x52, 0x49, 0x46, 0x46], 0);
+      view.setUint32(4, 36 + pcm.length + pad, true);
+      buf.set([0x57, 0x41, 0x56, 0x45], 8);
+      buf.set([0x66, 0x6d, 0x74, 0x20], 12);
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, 16000, true);
+      view.setUint32(28, 16000, true);
+      view.setUint16(32, 1, true);
+      view.setUint16(34, 8, true);
+      buf.set([0x64, 0x61, 0x74, 0x61], 36);
+      view.setUint32(40, pcm.length, true);
+      buf.set(pcm, 44);
+      return buf;
+    };
+
+    const withTrailing = new Uint8Array(44 + 4 + 3);
+    withTrailing.set(make8BitWav([1, 2, 3, 4]), 0);
+    new DataView(withTrailing.buffer).setUint32(4, withTrailing.byteLength - 8, true);
+    expect(() => mergeWavChunks([withTrailing])).toThrow(/trailing malformed bytes/);
+
+    const dataBeforeFmt = new Uint8Array(48);
+    const dv = new DataView(dataBeforeFmt.buffer);
+    dataBeforeFmt.set([0x52, 0x49, 0x46, 0x46], 0);
+    dv.setUint32(4, 40, true);
+    dataBeforeFmt.set([0x57, 0x41, 0x56, 0x45], 8);
+    dataBeforeFmt.set([0x64, 0x61, 0x74, 0x61], 12);
+    dv.setUint32(16, 0, true);
+    dataBeforeFmt.set([0x66, 0x6d, 0x74, 0x20], 20);
+    dv.setUint32(24, 16, true);
+    expect(() => mergeWavChunks([dataBeforeFmt])).toThrow(/data subchunk before fmt/);
+
+    const mergedOdd = mergeWavChunks([make8BitWav([10, 20]), make8BitWav([30])]);
+    expect(mergedOdd.byteLength).toBe(44 + 3 + 1);
+    const mergedView = new DataView(mergedOdd.buffer);
+    expect(mergedView.getUint32(4, true)).toBe(44 + 3 + 1 - 8);
+    expect(mergedView.getUint32(40, true)).toBe(3);
+    expect(Array.from(mergedOdd.subarray(44, 47))).toEqual([10, 20, 30]);
   });
 });
 
