@@ -39,9 +39,21 @@ export interface ExecutionClaimRecord {
 export interface MessageLifecycleStore {
   upsert(record: LifecycleMessageRecord): Promise<void>;
   get(messageId: string): Promise<LifecycleMessageRecord | null>;
-  claimRecoverable(workerId: string, nowMs: number, leaseDurationMs: number): Promise<readonly LifecycleMessageRecord[]>;
+  claimRecoverable(
+    workerId: string,
+    nowMs: number,
+    leaseDurationMs: number,
+    limit?: number
+  ): Promise<readonly LifecycleMessageRecord[]>;
   listDeadLetters(): Promise<readonly LifecycleMessageRecord[]>;
   claimExecution(
+    idempotencyKey: string,
+    agentId: AgentId,
+    leaseOwner: string,
+    nowMs: number,
+    leaseDurationMs: number
+  ): Promise<boolean>;
+  renewExecution(
     idempotencyKey: string,
     agentId: AgentId,
     leaseOwner: string,
@@ -67,10 +79,12 @@ export class InMemoryMessageLifecycleStore implements MessageLifecycleStore {
   async claimRecoverable(
     workerId: string,
     nowMs: number,
-    leaseDurationMs: number
+    leaseDurationMs: number,
+    limit = 20
   ): Promise<readonly LifecycleMessageRecord[]> {
     const claimed: LifecycleMessageRecord[] = [];
     for (const r of this.records.values()) {
+      if (claimed.length >= limit) break;
       const isRecoverableState = r.state === 'queued' || r.state === 'dispatched';
       const leaseExpired = r.leaseExpiresAtMs === undefined || r.leaseExpiresAtMs <= nowMs;
       if (isRecoverableState && r.nextAttemptAtMs <= nowMs && leaseExpired) {
@@ -110,6 +124,26 @@ export class InMemoryMessageLifecycleStore implements MessageLifecycleStore {
       agentId,
       status: 'claimed',
       leaseOwner,
+      leaseExpiresAtMs: nowMs + leaseDurationMs,
+      updatedAt: new Date(nowMs).toISOString(),
+    });
+    return true;
+  }
+
+  async renewExecution(
+    idempotencyKey: string,
+    agentId: AgentId,
+    leaseOwner: string,
+    nowMs: number,
+    leaseDurationMs: number
+  ): Promise<boolean> {
+    const claimKey = `${agentId}:${idempotencyKey}`;
+    const existing = this.claims.get(claimKey);
+    if (!existing || existing.status !== 'claimed' || existing.leaseOwner !== leaseOwner) {
+      return false;
+    }
+    this.claims.set(claimKey, {
+      ...existing,
       leaseExpiresAtMs: nowMs + leaseDurationMs,
       updatedAt: new Date(nowMs).toISOString(),
     });
@@ -201,16 +235,18 @@ export class D1MessageLifecycleStore implements MessageLifecycleStore {
   async claimRecoverable(
     workerId: string,
     nowMs: number,
-    leaseDurationMs: number
+    leaseDurationMs: number,
+    limit = 20
   ): Promise<readonly LifecycleMessageRecord[]> {
     const res = await this.db
       .prepare(
         `SELECT * FROM message_lifecycle
          WHERE state IN ('queued', 'dispatched')
            AND next_attempt_at_ms <= ?
-           AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms <= ?)`
+           AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms <= ?)
+         LIMIT ?`
       )
-      .bind(nowMs, nowMs)
+      .bind(nowMs, nowMs, limit)
       .all<Record<string, unknown>>();
 
     const claimed: LifecycleMessageRecord[] = [];
@@ -281,6 +317,24 @@ export class D1MessageLifecycleStore implements MessageLifecycleStore {
       .run();
 
     return (upd.meta?.changes ?? 0) === 1;
+  }
+
+  async renewExecution(
+    idempotencyKey: string,
+    agentId: AgentId,
+    leaseOwner: string,
+    nowMs: number,
+    leaseDurationMs: number
+  ): Promise<boolean> {
+    const res = await this.db
+      .prepare(
+        `UPDATE execution_claims
+         SET lease_expires_at_ms = ?, updated_at = ?
+         WHERE claim_key = ? AND status = 'claimed' AND lease_owner = ?`
+      )
+      .bind(nowMs + leaseDurationMs, new Date(nowMs).toISOString(), `${agentId}:${idempotencyKey}`, leaseOwner)
+      .run();
+    return (res.meta?.changes ?? 0) === 1;
   }
 
   async completeExecution(
@@ -466,12 +520,13 @@ export class MessageLifecycleManager {
   async recoverPending(
     nowMs = Date.now(),
     workerId = `worker-${crypto.randomUUID()}`,
-    leaseDurationMs = 30_000
+    leaseDurationMs = 30_000,
+    limit = 20
   ): Promise<{
     ready: readonly LifecycleMessageRecord[];
     expired: readonly LifecycleMessageRecord[];
   }> {
-    const candidates = await this.store.claimRecoverable(workerId, nowMs, leaseDurationMs);
+    const candidates = await this.store.claimRecoverable(workerId, nowMs, leaseDurationMs, limit);
     const ready: LifecycleMessageRecord[] = [];
     const expired: LifecycleMessageRecord[] = [];
 
@@ -502,12 +557,11 @@ export class MessageLifecycleManager {
     expired: number;
     failed: number;
   }> {
-    const { ready, expired } = await this.recoverPending(nowMs, workerId);
-    const batch = ready.slice(0, Math.max(0, limit));
+    const { ready, expired } = await this.recoverPending(nowMs, workerId, 30_000, limit);
     let redispatched = 0;
     let failed = 0;
 
-    for (const rec of batch) {
+    for (const rec of ready) {
       try {
         if (onRedispatch) {
           await onRedispatch(rec);
@@ -536,16 +590,26 @@ export class MessageLifecycleManager {
     idempotencyKey: string,
     agentId: AgentId,
     fn: () => Promise<T>,
-    options?: { leaseOwner?: string; nowMs?: number; leaseDurationMs?: number }
+    options?: {
+      leaseOwner?: string;
+      nowMs?: number;
+      leaseDurationMs?: number;
+      heartbeatIntervalMs?: number;
+    }
   ): Promise<{ executed: boolean; result?: T }> {
     const leaseOwner = options?.leaseOwner ?? `exec-${crypto.randomUUID()}`;
     const nowMs = options?.nowMs ?? Date.now();
     const leaseDurationMs = options?.leaseDurationMs ?? 30_000;
+    const heartbeatIntervalMs = options?.heartbeatIntervalMs ?? Math.max(50, Math.floor(leaseDurationMs / 3));
 
     const claimed = await this.store.claimExecution(idempotencyKey, agentId, leaseOwner, nowMs, leaseDurationMs);
     if (!claimed) {
       return { executed: false };
     }
+    const timer = setInterval(() => {
+      void this.store.renewExecution(idempotencyKey, agentId, leaseOwner, Date.now(), leaseDurationMs).catch(() => undefined);
+    }, heartbeatIntervalMs);
+
     try {
       const result = await fn();
       await this.store.completeExecution(idempotencyKey, agentId, leaseOwner, Date.now());
@@ -553,6 +617,8 @@ export class MessageLifecycleManager {
     } catch (err) {
       await this.store.failExecution(idempotencyKey, agentId, leaseOwner, Date.now());
       throw err;
+    } finally {
+      clearInterval(timer);
     }
   }
 

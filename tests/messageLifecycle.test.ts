@@ -323,4 +323,69 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
     const { runScheduledLifecycleRecovery } = await import('../src/worker/index');
     await expect(runScheduledLifecycleRecovery({ AEGIS_ENV: 'production' })).rejects.toThrow(/BLOCKED_CONFIGURATION/);
   });
+
+  it('enforces batch limit at D1 claim time, renews active leases, and rejects stale-owner renewal', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const { DatabaseSync } = await import('node:sqlite');
+
+    const db = new DatabaseSync(':memory:');
+    db.exec(readFileSync(resolve(process.cwd(), 'migrations/0016_message_lifecycle.sql'), 'utf8'));
+
+    const sqliteD1 = {
+      prepare(sql: string) {
+        return {
+          bind(...args: unknown[]) {
+            return {
+              async run() {
+                const info = db.prepare(sql).run(...(args as never[]));
+                return { meta: { changes: Number(info.changes ?? 0) } };
+              },
+              async all() {
+                return { results: db.prepare(sql).all(...(args as never[])) };
+              },
+            };
+          },
+          async all() {
+            return { results: db.prepare(sql).all() };
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    const store = new D1MessageLifecycleStore(sqliteD1);
+    const mgr = new MessageLifecycleManager(store);
+    const t0 = 7_000_000;
+
+    // 25 eligible records -> batch limit 20 claims only 20, leaving 5 unleased
+    for (let i = 0; i < 25; i++) {
+      await mgr.enqueue({
+        messageId: `msg-batch-${i}`,
+        idempotencyKey: `idem-batch-${i}`,
+        senderAgent: 'commander',
+        receiverAgent: 'developer',
+        deadlineAtMs: t0 + 60_000,
+        nowMs: t0,
+      });
+    }
+
+    const redelivered: string[] = [];
+    const batchRes = await mgr.runRecoveryBatch(t0 + 100, 'worker-batch', 20, async (rec) => {
+      redelivered.push(rec.messageId);
+    });
+    expect(batchRes.redispatched).toBe(20);
+    expect(redelivered.length).toBe(20);
+
+    const unleasedRow = db
+      .prepare('SELECT COUNT(*) AS cnt FROM message_lifecycle WHERE lease_owner IS NULL')
+      .get() as { cnt: number };
+    expect(unleasedRow.cnt).toBe(5);
+
+    // Lease renewal succeeds for current owner, fails for stale owner after takeover
+    expect(await store.claimExecution('idem-renew', 'developer', 'owner-1', t0, 1000)).toBe(true);
+    expect(await store.renewExecution('idem-renew', 'developer', 'owner-1', t0 + 500, 1000)).toBe(true);
+    expect(await store.claimExecution('idem-renew', 'developer', 'owner-2', t0 + 2000, 1000)).toBe(true);
+    expect(await store.renewExecution('idem-renew', 'developer', 'owner-1', t0 + 2100, 1000)).toBe(false);
+    db.close();
+  });
 });

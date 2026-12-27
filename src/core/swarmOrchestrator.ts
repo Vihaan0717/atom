@@ -25,6 +25,8 @@ export interface SwarmExecutionResult {
   pausedForQuota: boolean;
   injectedSkills?: SkillInjectionProvenance[];
   excludedSkills?: SkillExclusionRecord[];
+  lifecycleStatus?: 'acknowledged' | 'ack_failed';
+  lifecycleErrors?: string[];
 }
 
 export class SwarmOrchestrator {
@@ -94,6 +96,7 @@ export class SwarmOrchestrator {
     const evidenceRefs: string[] = [];
     const allInjectedSkills: SkillInjectionProvenance[] = [];
     const allExcludedSkills: SkillExclusionRecord[] = [];
+    const lifecycleErrors: string[] = [];
 
     // Retrieve persisted outputs from upstream tasks if provided
     if (Array.isArray(upstreamTaskIds) && upstreamTaskIds.length > 0) {
@@ -211,7 +214,9 @@ export class SwarmOrchestrator {
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Agent generation failed.';
         if (this.lifecycle && delegatedMessageId) {
-          await this.lifecycle.recordFailure(delegatedMessageId, msg).catch(() => undefined);
+          await this.lifecycle.recordFailure(delegatedMessageId, msg).catch((lcErr) => {
+            lifecycleErrors.push(`recordFailure(${delegatedMessageId}): ${(lcErr as Error).message}`);
+          });
         }
         await this.agentRuns.fail(run.id, msg);
         await this.workflows.update(workflowId, {
@@ -237,7 +242,9 @@ export class SwarmOrchestrator {
 
       await this.agentRuns.complete(run.id, aiRes.content);
       if (this.lifecycle && delegatedMessageId) {
-        await this.lifecycle.markAcknowledged(delegatedMessageId).catch(() => undefined);
+        await this.lifecycle.markAcknowledged(delegatedMessageId).catch((lcErr) => {
+          lifecycleErrors.push(`markAcknowledged(${delegatedMessageId}): ${(lcErr as Error).message}`);
+        });
       }
       specialistOutputs.push(`[${step.agentId} | ${taskId} | ${run.id}] ${aiRes.content}`);
       evidenceRefs.push(`${taskId}:${run.id}`);
@@ -351,6 +358,8 @@ export class SwarmOrchestrator {
       pausedForQuota: false,
       injectedSkills: allInjectedSkills.length > 0 ? allInjectedSkills : undefined,
       excludedSkills: allExcludedSkills.length > 0 ? allExcludedSkills : undefined,
+      lifecycleStatus: lifecycleErrors.length > 0 ? 'ack_failed' : 'acknowledged',
+      lifecycleErrors: lifecycleErrors.length > 0 ? lifecycleErrors : undefined,
     };
   }
 }
