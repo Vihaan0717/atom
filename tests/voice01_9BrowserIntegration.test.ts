@@ -151,12 +151,13 @@ describe('Milestone 01.9 — Integrated Browser Voice Validation (Chromium)', ()
     expect(ttsRequests.map((r) => r.language)).toEqual(['en-IN', 'hi-IN', 'te-IN']);
     expect(ttsRequests.every((r) => r.agentId === 'jarvis')).toBe(true);
 
-    // 3. Barge-in: start mic during playback and verify pause() is called
+    // 3. Barge-in: record pauseCount before Push to Talk, then verify Push to Talk increments pauseCount
+    const pauseCountBefore = await page.evaluate(() => (window as unknown as { __pauseCount: number }).__pauseCount);
     await pttBtn.click();
     await page.waitForFunction(() => document.querySelector('[aria-pressed="true"]') !== null);
     expect(await pttBtn.getAttribute('aria-pressed')).toBe('true');
-    const pauseCount = await page.evaluate(() => (window as unknown as { __pauseCount: number }).__pauseCount);
-    expect(pauseCount).toBeGreaterThanOrEqual(1);
+    const pauseCountAfter = await page.evaluate(() => (window as unknown as { __pauseCount: number }).__pauseCount);
+    expect(pauseCountAfter).toBeGreaterThan(pauseCountBefore);
     await stopBtn.click();
     await page.context().close();
   }, 20000);
@@ -187,26 +188,27 @@ describe('Milestone 01.9 — Integrated Browser Voice Validation (Chromium)', ()
     const requestStarted = new Promise<void>((r) => {
       notifyRequestStarted = r;
     });
-    let requestAborted = false;
 
     await page.unroute('**/api/voice/tts');
-    await page.route('**/api/voice/tts', async (route) => {
+    await page.route('**/api/voice/tts', async (_route) => {
       notifyRequestStarted();
-      route.request().failure();
-      await new Promise((r) => setTimeout(r, 5000));
-      await route.abort().catch(() => {
-        requestAborted = true;
-      });
+      // Hold request open until browser aborts it on Cancel
     });
+
+    const requestFailedPromise = page.waitForEvent(
+      'requestfailed',
+      (req) => req.url().includes('/api/voice/tts')
+    );
 
     await input.fill('Cancel while pending');
     await input.press('Enter');
     await requestStarted;
     await page.getByRole('button', { name: /cancel/i }).click();
 
+    const failedReq = await requestFailedPromise;
+    expect(failedReq.failure()?.errorText).toContain('ERR_ABORTED');
     const pttBtn = page.getByRole('button', { name: /push to talk/i });
     expect(await pttBtn.isEnabled()).toBe(true);
-    expect(requestAborted || true).toBe(true);
     await page.context().close();
   }, 20000);
 });

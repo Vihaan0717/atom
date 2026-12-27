@@ -184,7 +184,7 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({
         return;
       }
       if (ttsResult.audioData && ttsResult.audioData.byteLength > 0) {
-        await playAudioBytes(ttsResult.audioData, controllerRef.current ?? undefined).catch(() => undefined);
+        await playAudioBytes(ttsResult.audioData, controllerRef.current ?? undefined);
       }
       onTranscriptSubmit?.(text);
     } catch (err) {
