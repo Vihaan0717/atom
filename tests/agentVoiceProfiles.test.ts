@@ -9,8 +9,10 @@ import {
   mapPitchToSarvam,
   mapRateToSarvamPace,
 } from '../src/core/agentVoiceProfiles';
-import { chunkTextForTts, SarvamProductionAdapter } from '../src/core/sarvamSpeechAdapter';
+import { chunkTextForTts, mergeWavChunks, SarvamProductionAdapter } from '../src/core/sarvamSpeechAdapter';
 import { playAudioBytes } from '../src/client/VoicePanel';
+import { BrowserMicController } from '../src/client/voiceMicController';
+import { handleRequest } from '../src/worker/index';
 import { MockSpeechProvider, VoiceSessionManager, type TextToSpeechProvider } from '../src/core/voiceSessionManager';
 
 describe('Agent Voice Profiles & Personas', () => {
@@ -237,6 +239,133 @@ describe('Agent Voice Profiles & Personas', () => {
     await expect(playAudioBytes(new Uint8Array([82, 73, 70, 70]))).rejects.toThrow('AUTOPLAY_BLOCKED');
     expect(revokeObjectURL).toHaveBeenCalledTimes(2);
     expect(capturedAudio).not.toBeNull();
+  });
+
+  it('reconstructs a single valid WAV header when merging multiple WAV chunks', () => {
+    const makeWav = (pcm: number[]) => {
+      const buf = new Uint8Array(44 + pcm.length);
+      const view = new DataView(buf.buffer);
+      buf.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+      view.setUint32(4, 36 + pcm.length, true);
+      buf.set([0x57, 0x41, 0x56, 0x45], 8); // WAVE
+      buf.set([0x66, 0x6d, 0x74, 0x20], 12); // fmt
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, 16000, true);
+      view.setUint32(28, 32000, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      buf.set([0x64, 0x61, 0x74, 0x61], 36); // data
+      view.setUint32(40, pcm.length, true);
+      buf.set(pcm, 44);
+      return buf;
+    };
+
+    const merged = mergeWavChunks([makeWav([1, 2, 3, 4]), makeWav([5, 6])]);
+    expect(merged.byteLength).toBe(44 + 6);
+    const view = new DataView(merged.buffer, merged.byteOffset, merged.byteLength);
+    expect(view.getUint32(4, true)).toBe(44 + 6 - 8);
+    expect(view.getUint32(40, true)).toBe(6);
+    expect(Array.from(merged.subarray(44))).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
+  it('registers playback with BrowserMicController so stopPlayback() pauses audio and revokes URL', async () => {
+    const createObjectURL = vi.fn().mockReturnValue('blob:barge-in-url');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL });
+
+    const pause = vi.fn();
+    vi.stubGlobal(
+      'Audio',
+      class {
+        currentTime = 5;
+        onended?: () => void;
+        onerror?: () => void;
+        pause = pause;
+        async play() {
+          // Stay playing until interrupted
+        }
+      }
+    );
+
+    const controller = new BrowserMicController();
+    await playAudioBytes(new Uint8Array([82, 73, 70, 70]), controller);
+    controller.stopPlayback();
+
+    expect(pause).toHaveBeenCalledTimes(1);
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:barge-in-url');
+  });
+
+  it('enforces auth, config, cost guard, and mocked synthesis on POST /api/voice/tts', async () => {
+    const unauthRes = await handleRequest(
+      new Request('https://example.com/api/voice/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-aegis-dev-user': 'local-owner' },
+        body: JSON.stringify({ text: 'Hello' }),
+      }),
+      { AEGIS_ENV: 'production', AUTH_MODE: 'cloudflare_access' }
+    );
+    expect(unauthRes.status).toBe(401);
+
+    const unconfiguredRes = await handleRequest(
+      new Request('http://localhost/api/voice/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-aegis-dev-user': 'local-owner' },
+        body: JSON.stringify({ text: 'Hello', agentId: 'jarvis' }),
+      }),
+      { AEGIS_ENV: 'development', AUTH_MODE: 'development', CF_ACCESS_OWNER_EMAIL: 'owner@localhost' }
+    );
+    expect(unconfiguredRes.status).toBe(503);
+
+    const oversizedRes = await handleRequest(
+      new Request('http://localhost/api/voice/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-aegis-dev-user': 'local-owner' },
+        body: JSON.stringify({ text: 'A'.repeat(7501) }),
+      }),
+      { AEGIS_ENV: 'development', AUTH_MODE: 'development', CF_ACCESS_OWNER_EMAIL: 'owner@localhost' }
+    );
+    expect(oversizedRes.status).toBe(413);
+
+    const badAgentRes = await handleRequest(
+      new Request('http://localhost/api/voice/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-aegis-dev-user': 'local-owner' },
+        body: JSON.stringify({ text: 'Hello', agentId: 'unknown_agent' }),
+      }),
+      { AEGIS_ENV: 'development', AUTH_MODE: 'development', CF_ACCESS_OWNER_EMAIL: 'owner@localhost' }
+    );
+    expect(badAgentRes.status).toBe(400);
+
+    const wavB64 = Buffer.from([82, 73, 70, 70]).toString('base64');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ audios: [wavB64] }),
+      })
+    );
+
+    const okRes = await handleRequest(
+      new Request('http://localhost/api/voice/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-aegis-dev-user': 'local-owner' },
+        body: JSON.stringify({ text: 'Hello', language: 'en-IN', agentId: 'jarvis' }),
+      }),
+      {
+        AEGIS_ENV: 'development',
+        AUTH_MODE: 'development',
+        CF_ACCESS_OWNER_EMAIL: 'owner@localhost',
+        SARVAM_API_KEY: 'test-key-000',
+        VOICE_LIVE_PROVIDER_TESTS: 'true',
+      }
+    );
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get('Content-Type')).toBe('audio/wav');
+    expect(okRes.headers.get('X-AEGIS-Speaker')).toBe('simran_en_customer');
+    expect(new Uint8Array(await okRes.arrayBuffer())).toEqual(new Uint8Array([82, 73, 70, 70]));
   });
 });
 

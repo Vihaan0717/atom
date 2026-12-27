@@ -179,7 +179,7 @@ export class SarvamProductionAdapter implements SpeechToTextProvider, TextToSpee
       totalBytes += part.byteLength;
     }
 
-    const audioData = concatUint8Arrays(audioParts, totalBytes);
+    const audioData = mergeWavChunks(audioParts);
     return {
       audioBytes: audioData.byteLength,
       durationMs: Math.max(200, text.length * 40),
@@ -217,6 +217,75 @@ export function chunkTextForTts(text: string, maxChars = 2500): string[] {
   }
   if (current) chunks.push(current);
   return chunks;
+}
+
+export function mergeWavChunks(parts: Uint8Array[]): Uint8Array {
+  if (parts.length === 0) return new Uint8Array(0);
+  if (parts.length === 1) return parts[0];
+
+  const first = parts[0];
+  if (!isRiffWave(first)) {
+    const total = parts.reduce((sum, p) => sum + p.byteLength, 0);
+    return concatUint8Arrays(parts, total);
+  }
+
+  const firstData = extractWavDataChunk(first);
+  if (!firstData) {
+    const total = parts.reduce((sum, p) => sum + p.byteLength, 0);
+    return concatUint8Arrays(parts, total);
+  }
+
+  const headerTemplate = first.slice(0, firstData.dataOffset);
+  const dataSlices: Uint8Array[] = [firstData.pcmData];
+  let totalDataBytes = firstData.pcmData.byteLength;
+
+  for (let i = 1; i < parts.length; i++) {
+    const next = parts[i];
+    const nextData = isRiffWave(next) ? extractWavDataChunk(next) : null;
+    const pcm = nextData ? nextData.pcmData : next;
+    dataSlices.push(pcm);
+    totalDataBytes += pcm.byteLength;
+  }
+
+  const merged = new Uint8Array(headerTemplate.byteLength + totalDataBytes);
+  merged.set(headerTemplate, 0);
+  let offset = headerTemplate.byteLength;
+  for (const slice of dataSlices) {
+    merged.set(slice, offset);
+    offset += slice.byteLength;
+  }
+
+  const view = new DataView(merged.buffer, merged.byteOffset, merged.byteLength);
+  // RIFF ChunkSize = total file size - 8 bytes
+  view.setUint32(4, merged.byteLength - 8, true);
+  // data Subchunk2Size at dataOffset - 4
+  view.setUint32(firstData.dataOffset - 4, totalDataBytes, true);
+  return merged;
+}
+
+function isRiffWave(buf: Uint8Array): boolean {
+  return (
+    buf.byteLength >= 44 &&
+    buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 && // RIFF
+    buf[8] === 0x57 && buf[9] === 0x41 && buf[10] === 0x56 && buf[11] === 0x45 // WAVE
+  );
+}
+
+function extractWavDataChunk(buf: Uint8Array): { dataOffset: number; pcmData: Uint8Array } | null {
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let offset = 12;
+  while (offset + 8 <= buf.byteLength) {
+    const id =
+      String.fromCharCode(buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]);
+    const size = view.getUint32(offset + 4, true);
+    const dataStart = offset + 8;
+    if (id === 'data') {
+      const dataEnd = Math.min(buf.byteLength, dataStart + size);
+      return { dataOffset: dataStart, pcmData: buf.subarray(dataStart, dataEnd) };
+    }
+    offset = dataStart + size + (size % 2);
+  }
+  return null;
 }
 
 function concatUint8Arrays(parts: Uint8Array[], totalBytes: number): Uint8Array {

@@ -61,13 +61,28 @@ export class BackendTtsProvider implements TextToSpeechProvider {
   }
 }
 
-export async function playAudioBytes(audioData: Uint8Array): Promise<void> {
+export async function playAudioBytes(
+  audioData: Uint8Array,
+  controller?: BrowserMicController
+): Promise<void> {
   if (audioData.byteLength === 0 || typeof Audio === 'undefined' || typeof URL === 'undefined') {
     return;
   }
   const blobUrl = URL.createObjectURL(new Blob([new Uint8Array(audioData)], { type: 'audio/wav' }));
   const audio = new Audio(blobUrl);
-  const cleanup = () => URL.revokeObjectURL(blobUrl);
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    URL.revokeObjectURL(blobUrl);
+  };
+  controller?.registerPlayback({
+    stop: () => {
+      audio.pause();
+      audio.currentTime = 0;
+      cleanup();
+    },
+  });
   audio.onended = cleanup;
   audio.onerror = cleanup;
   try {
@@ -124,7 +139,7 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({
       setResponseText(reply);
       const ttsResult = await sessionRef.current!.speakResponse(reply, turn.activeLanguage, agentId);
       if (ttsResult.audioData && ttsResult.audioData.byteLength > 0) {
-        await playAudioBytes(ttsResult.audioData).catch(() => undefined);
+        await playAudioBytes(ttsResult.audioData, controllerRef.current ?? undefined).catch(() => undefined);
       }
       onTranscriptSubmit?.(text);
     } finally {

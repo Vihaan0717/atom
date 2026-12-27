@@ -118,6 +118,8 @@ export interface Env {
   AEGIS_DAILY_TOKEN_BUDGET?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
+  SARVAM_API_KEY?: string;
+  VOICE_LIVE_PROVIDER_TESTS?: string;
 }
 
 const memQuotaRepo = new InMemoryQuotaRepository();
@@ -1629,6 +1631,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   }
 
   if (path === '/api/voice/tts' && request.method === 'POST') {
+    const MAX_TTS_TEXT_CHARS = 7500;
     const body = (await request.json().catch(() => ({}))) as {
       text?: string;
       language?: 'en-IN' | 'te-IN' | 'hi-IN';
@@ -1638,19 +1641,28 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
     if (!body.text || typeof body.text !== 'string' || !body.text.trim()) {
       return json({ error: 'Text is required for TTS synthesis.' }, 400);
     }
+    if (body.text.length > MAX_TTS_TEXT_CHARS) {
+      return json({ error: `Text exceeds maximum allowed length of ${MAX_TTS_TEXT_CHARS} characters.` }, 413);
+    }
 
     const language = body.language ?? 'en-IN';
-    const envRecord = env as unknown as Record<string, string | undefined>;
+    if (!['en-IN', 'te-IN', 'hi-IN'].includes(language)) {
+      return json({ error: 'Unsupported language code.' }, 400);
+    }
+
     const { SarvamProductionAdapter, SarvamProviderError } = await import('../core/sarvamSpeechAdapter');
     const { getAgentVoiceProfile } = await import('../core/agentVoiceProfiles');
 
     const voiceProfile = body.agentId
       ? getAgentVoiceProfile(body.agentId as Parameters<typeof getAgentVoiceProfile>[0])
       : undefined;
+    if (body.agentId && !voiceProfile) {
+      return json({ error: 'Unknown agentId.' }, 400);
+    }
 
     const adapter = new SarvamProductionAdapter({
-      apiKey: envRecord.SARVAM_API_KEY,
-      liveEnabled: envRecord.VOICE_LIVE_PROVIDER_TESTS === 'true',
+      apiKey: env.SARVAM_API_KEY,
+      liveEnabled: env.VOICE_LIVE_PROVIDER_TESTS === 'true',
     });
 
     try {
