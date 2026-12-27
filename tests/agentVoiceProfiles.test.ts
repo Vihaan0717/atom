@@ -10,7 +10,7 @@ import {
   mapRateToSarvamPace,
 } from '../src/core/agentVoiceProfiles';
 import { chunkTextForTts, mergeWavChunks, SarvamProductionAdapter } from '../src/core/sarvamSpeechAdapter';
-import { playAudioBytes } from '../src/client/VoicePanel';
+import { BackendTtsProvider, playAudioBytes } from '../src/client/VoicePanel';
 import { BrowserMicController } from '../src/client/voiceMicController';
 import { handleRequest } from '../src/worker/index';
 import { MockSpeechProvider, VoiceSessionManager, type TextToSpeechProvider } from '../src/core/voiceSessionManager';
@@ -358,7 +358,7 @@ describe('Agent Voice Profiles & Personas', () => {
     expect(() => mergeWavChunks([new Uint8Array([1, 2, 3, 4])])).toThrow(/RIFF\/WAVE/);
 
     const truncated = makeWav([1, 2, 3, 4]).slice(0, 45);
-    expect(() => mergeWavChunks([truncated])).toThrow(/truncated/);
+    expect(() => mergeWavChunks([truncated])).toThrow(/RIFF size mismatch|truncated/);
 
     expect(() => mergeWavChunks([makeWav([1, 2], 16000), makeWav([3, 4], 24000)])).toThrow(/format mismatch/);
   });
@@ -466,6 +466,121 @@ describe('Agent Voice Profiles & Personas', () => {
     expect(okRes.headers.get('Content-Type')).toBe('audio/wav');
     expect(okRes.headers.get('X-AEGIS-Speaker')).toBe('simran_en_customer');
     expect(new Uint8Array(await okRes.arrayBuffer())).toEqual(validWav);
+
+    const abortedController = new AbortController();
+    abortedController.abort();
+    const cancelledRes = await handleRequest(
+      new Request('http://localhost/api/voice/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-aegis-dev-user': 'local-owner' },
+        body: JSON.stringify({ text: 'Hello', language: 'en-IN', agentId: 'jarvis' }),
+        signal: abortedController.signal,
+      }),
+      {
+        AEGIS_ENV: 'development',
+        AUTH_MODE: 'development',
+        SARVAM_API_KEY: 'test-key-000',
+        VOICE_LIVE_PROVIDER_TESTS: 'true',
+      }
+    );
+    expect(cancelledRes.status).toBe(499);
+  });
+
+  it('aborts in-flight BackendTtsProvider fetch and stops multi-chunk Sarvam synthesis on AbortSignal', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    const fetchMock = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const backend = new BackendTtsProvider('/api/voice/tts');
+    const session = new VoiceSessionManager(new MockSpeechProvider(), backend);
+    const ac = new AbortController();
+
+    const pending = session.speakResponse('Hello', 'en-IN', 'jarvis', ac.signal);
+    ac.abort();
+    await expect(pending).rejects.toThrow('Aborted');
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(session.isSpeaking()).toBe(false);
+
+    const multiChunkAc = new AbortController();
+    const validWav = new Uint8Array(48);
+    const wavView = new DataView(validWav.buffer);
+    validWav.set([0x52, 0x49, 0x46, 0x46], 0);
+    wavView.setUint32(4, 40, true);
+    validWav.set([0x57, 0x41, 0x56, 0x45], 8);
+    validWav.set([0x66, 0x6d, 0x74, 0x20], 12);
+    wavView.setUint32(16, 16, true);
+    wavView.setUint16(20, 1, true);
+    wavView.setUint16(22, 1, true);
+    wavView.setUint32(24, 16000, true);
+    wavView.setUint32(28, 32000, true);
+    wavView.setUint16(32, 2, true);
+    wavView.setUint16(34, 16, true);
+    validWav.set([0x64, 0x61, 0x74, 0x61], 36);
+    wavView.setUint32(40, 4, true);
+    validWav.set([1, 2, 3, 4], 44);
+    const wavB64 = Buffer.from(validWav).toString('base64');
+
+    const chunkFetchMock = vi.fn().mockImplementationOnce(async () => {
+      multiChunkAc.abort();
+      return { ok: true, status: 200, json: async () => ({ audios: [wavB64] }) };
+    });
+    vi.stubGlobal('fetch', chunkFetchMock);
+
+    const adapter = new SarvamProductionAdapter({ apiKey: 'test-key-000', liveEnabled: true });
+    const longText = `${'A'.repeat(1800)}. ${'B'.repeat(1800)}.`;
+    const chunkRes = await adapter.synthesizeWithProfile(
+      longText,
+      'en-IN',
+      getAgentVoiceProfile('jarvis'),
+      multiChunkAc.signal
+    );
+    expect(chunkFetchMock).toHaveBeenCalledTimes(1);
+    expect(chunkRes.cancelled).toBe(true);
+  });
+
+  it('rejects WAV chunks with bad RIFF size, bad blockAlign, unsupported encoding, or misaligned PCM', () => {
+    const makeWav = (pcmLength: number) => {
+      const buf = new Uint8Array(44 + pcmLength);
+      const view = new DataView(buf.buffer);
+      buf.set([0x52, 0x49, 0x46, 0x46], 0);
+      view.setUint32(4, 36 + pcmLength, true);
+      buf.set([0x57, 0x41, 0x56, 0x45], 8);
+      buf.set([0x66, 0x6d, 0x74, 0x20], 12);
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, 16000, true);
+      view.setUint32(28, 32000, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      buf.set([0x64, 0x61, 0x74, 0x61], 36);
+      view.setUint32(40, pcmLength, true);
+      return buf;
+    };
+
+    const badRiffSize = makeWav(4);
+    new DataView(badRiffSize.buffer).setUint32(4, 999, true);
+    expect(() => mergeWavChunks([badRiffSize])).toThrow(/RIFF size mismatch/);
+
+    const badBlockAlign = makeWav(4);
+    new DataView(badBlockAlign.buffer).setUint16(32, 4, true);
+    expect(() => mergeWavChunks([badBlockAlign])).toThrow(/blockAlign or byteRate/);
+
+    const badEncoding = makeWav(4);
+    new DataView(badEncoding.buffer).setUint16(20, 7, true);
+    expect(() => mergeWavChunks([badEncoding])).toThrow(/unsupported audio encoding/);
+
+    const misalignedPcm = makeWav(3);
+    expect(() => mergeWavChunks([misalignedPcm])).toThrow(/incomplete padding byte|blockAlign/);
   });
 });
 

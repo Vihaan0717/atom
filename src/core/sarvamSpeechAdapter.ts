@@ -165,8 +165,15 @@ export class SarvamProductionAdapter implements SpeechToTextProvider, TextToSpee
         }),
         signal,
       }).catch((err) => {
+        if (signal?.aborted || (err as Error).name === 'AbortError') {
+          return null;
+        }
         throw new SarvamProviderError('NETWORK_ERROR', (err as Error).message);
       });
+
+      if (!res) {
+        return { audioBytes: 0, durationMs: 0, cancelled: true };
+      }
 
       if (!res.ok) {
         throw new SarvamProviderError(SarvamProductionAdapter.classifyHttpStatus(res.status), `HTTP ${res.status}`);
@@ -277,8 +284,16 @@ function parseWavChunk(buf: Uint8Array, index: number): ParsedWav {
     throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} is missing RIFF/WAVE header.`);
   }
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const declaredRiffSize = view.getUint32(4, true);
+  if (declaredRiffSize + 8 !== buf.byteLength) {
+    throw new SarvamProviderError(
+      'INVALID_AUDIO_FORMAT',
+      `WAV chunk ${index} RIFF size mismatch (declared ${declaredRiffSize + 8}, actual ${buf.byteLength}).`
+    );
+  }
+
   let offset = 12;
-  let fmt: ParsedWav['fmt'] | null = null;
+  let fmt: (ParsedWav['fmt'] & { blockAlign: number; byteRate: number }) | null = null;
   let dataOffset = -1;
   let pcmData: Uint8Array | null = null;
 
@@ -290,24 +305,50 @@ function parseWavChunk(buf: Uint8Array, index: number): ParsedWav {
       throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} has truncated '${id}' subchunk.`);
     }
     if (id === 'fmt ') {
+      if (fmt) {
+        throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} has duplicate fmt subchunk.`);
+      }
       if (size < 16) {
         throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} has invalid fmt subchunk.`);
       }
-      fmt = {
-        audioFormat: view.getUint16(dataStart, true),
-        numChannels: view.getUint16(dataStart + 2, true),
-        sampleRate: view.getUint32(dataStart + 4, true),
-        bitsPerSample: view.getUint16(dataStart + 14, true),
-      };
+      const audioFormat = view.getUint16(dataStart, true);
+      const numChannels = view.getUint16(dataStart + 2, true);
+      const sampleRate = view.getUint32(dataStart + 4, true);
+      const byteRate = view.getUint32(dataStart + 8, true);
+      const blockAlign = view.getUint16(dataStart + 12, true);
+      const bitsPerSample = view.getUint16(dataStart + 14, true);
+
+      if ((audioFormat !== 1 && audioFormat !== 3) || numChannels === 0 || sampleRate === 0) {
+        throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} has unsupported audio encoding.`);
+      }
+      if (bitsPerSample === 0 || bitsPerSample % 8 !== 0) {
+        throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} has invalid bitsPerSample.`);
+      }
+      const expectedBlockAlign = numChannels * (bitsPerSample / 8);
+      const expectedByteRate = sampleRate * expectedBlockAlign;
+      if (blockAlign !== expectedBlockAlign || byteRate !== expectedByteRate) {
+        throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} has inconsistent blockAlign or byteRate.`);
+      }
+      fmt = { audioFormat, numChannels, sampleRate, bitsPerSample, blockAlign, byteRate };
     } else if (id === 'data') {
+      if (pcmData) {
+        throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} has duplicate data subchunk.`);
+      }
       dataOffset = dataStart;
       pcmData = buf.subarray(dataStart, dataStart + size);
     }
-    offset = dataStart + size + (size % 2);
+    const nextOffset = dataStart + size + (size % 2);
+    if (nextOffset > buf.byteLength) {
+      throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} has incomplete padding byte.`);
+    }
+    offset = nextOffset;
   }
 
   if (!fmt || dataOffset < 0 || !pcmData) {
     throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} is missing required fmt or data subchunk.`);
+  }
+  if (pcmData.byteLength % fmt.blockAlign !== 0) {
+    throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} PCM data is not aligned to blockAlign.`);
   }
   return { fmt, dataOffset, pcmData };
 }

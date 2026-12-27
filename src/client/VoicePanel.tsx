@@ -29,15 +29,19 @@ export class BackendTtsProvider implements TextToSpeechProvider {
 
   constructor(private readonly endpoint = '/api/voice/tts') {}
 
-  async synthesize(text: string, language: SupportedVoiceLanguage) {
-    return this.synthesizeWithProfile(text, language, undefined);
+  async synthesize(text: string, language: SupportedVoiceLanguage, signal?: AbortSignal) {
+    return this.synthesizeWithProfile(text, language, undefined, signal);
   }
 
   async synthesizeWithProfile(
     text: string,
     language: SupportedVoiceLanguage,
-    voiceProfile?: AgentVoiceProfile
+    voiceProfile?: AgentVoiceProfile,
+    signal?: AbortSignal
   ) {
+    if (signal?.aborted) {
+      return { audioBytes: 0, durationMs: 0, cancelled: true };
+    }
     const res = await fetch(this.endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -46,6 +50,7 @@ export class BackendTtsProvider implements TextToSpeechProvider {
         language,
         agentId: voiceProfile?.agentId,
       }),
+      signal,
     });
     if (!res.ok) {
       throw new Error(`TTS backend error: HTTP ${res.status}`);
@@ -158,8 +163,13 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({
       }
       const reply = `Routed intent: ${turn.route.intent} (${turn.activeLanguage})`;
       setResponseText(reply);
-      const ttsResult = await sessionRef.current!.speakResponse(reply, turn.activeLanguage, agentId);
-      if (generation !== synthesisGenerationRef.current || abortController.signal.aborted) {
+      const ttsResult = await sessionRef.current!.speakResponse(
+        reply,
+        turn.activeLanguage,
+        agentId,
+        abortController.signal
+      );
+      if (ttsResult.cancelled || generation !== synthesisGenerationRef.current || abortController.signal.aborted) {
         return;
       }
       if (ttsResult.audioData && ttsResult.audioData.byteLength > 0) {

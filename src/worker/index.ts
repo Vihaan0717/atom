@@ -1666,7 +1666,10 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
     });
 
     try {
-      const result = await adapter.synthesizeWithProfile(body.text, language, voiceProfile);
+      const result = await adapter.synthesizeWithProfile(body.text, language, voiceProfile, request.signal);
+      if (result.cancelled || request.signal.aborted) {
+        return json({ error: 'Synthesis cancelled by client.', cancelled: true }, 499);
+      }
       const audioBytes = result.audioData ? new Uint8Array(result.audioData) : new Uint8Array(0);
       return new Response(audioBytes, {
         status: 200,
@@ -1676,6 +1679,9 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
         },
       });
     } catch (err) {
+      if (request.signal.aborted) {
+        return json({ error: 'Synthesis cancelled by client.', cancelled: true }, 499);
+      }
       if (err instanceof SarvamProviderError) {
         const status =
           err.code === 'CREDENTIALS_MISSING' || err.code === 'LIVE_PROVIDER_DISABLED'

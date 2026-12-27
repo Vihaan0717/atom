@@ -18,7 +18,7 @@ export interface SpeechToTextProvider {
 
 export interface TextToSpeechProvider {
   readonly providerId: string;
-  synthesize(text: string, language: SupportedVoiceLanguage): Promise<{
+  synthesize(text: string, language: SupportedVoiceLanguage, signal?: AbortSignal): Promise<{
     audioBytes: number;
     durationMs: number;
     cancelled: boolean;
@@ -28,7 +28,8 @@ export interface TextToSpeechProvider {
   synthesizeWithProfile?(
     text: string,
     language: SupportedVoiceLanguage,
-    voiceProfile?: AgentVoiceProfile
+    voiceProfile?: AgentVoiceProfile,
+    signal?: AbortSignal
   ): Promise<{
     audioBytes: number;
     durationMs: number;
@@ -164,7 +165,12 @@ export class VoiceSessionManager {
     };
   }
 
-  public async speakResponse(text: string, language?: SupportedVoiceLanguage, agentId?: AgentId) {
+  public async speakResponse(
+    text: string,
+    language?: SupportedVoiceLanguage,
+    agentId?: AgentId,
+    signal?: AbortSignal
+  ) {
     const lang = language || this.activeLanguage;
     const voiceProfile = agentId ? getAgentVoiceProfile(agentId) : undefined;
     this.speaking = true;
@@ -172,9 +178,11 @@ export class VoiceSessionManager {
     try {
       const canUseProfile = Boolean(voiceProfile && this.tts.synthesizeWithProfile);
       const result = canUseProfile
-        ? await this.tts.synthesizeWithProfile!(text, lang, voiceProfile)
-        : await this.tts.synthesize(text, lang);
-      this.history.push({ role: 'assistant', text, language: lang });
+        ? await this.tts.synthesizeWithProfile!(text, lang, voiceProfile, signal)
+        : await this.tts.synthesize(text, lang, signal);
+      if (!result.cancelled) {
+        this.history.push({ role: 'assistant', text, language: lang });
+      }
       return {
         ...result,
         voiceProfile: canUseProfile ? voiceProfile : undefined,
