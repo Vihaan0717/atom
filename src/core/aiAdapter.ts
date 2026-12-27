@@ -312,6 +312,14 @@ export class GeminiModelAdapter implements AIProviderAdapter {
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const onCallerAbort = () => controller.abort(request.signal?.reason);
+    if (request.signal) {
+      if (request.signal.aborted) {
+        controller.abort(request.signal.reason);
+      } else {
+        request.signal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+    }
 
     try {
       const res = await fetch(endpoint, {
@@ -338,6 +346,9 @@ export class GeminiModelAdapter implements AIProviderAdapter {
 
       const contentType = res.headers.get('content-type') ?? '';
       const rawText = await res.text();
+      if (request.signal?.aborted) {
+        throw new Error('REQUEST_CANCELLED: Caller aborted Gemini request.');
+      }
       if (!contentType.includes('application/json')) {
         throw new ProviderError({
           provider: 'gemini',
@@ -431,6 +442,7 @@ export class GeminiModelAdapter implements AIProviderAdapter {
       });
     } finally {
       clearTimeout(timer);
+      request.signal?.removeEventListener('abort', onCallerAbort);
     }
   }
 

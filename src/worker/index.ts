@@ -1855,6 +1855,9 @@ export async function runScheduledLifecycleRecovery(
   }
   const store = env.DB ? new D1MessageLifecycleStore(env.DB) : memLifecycleStore;
   const manager = new MessageLifecycleManager(store);
+  const aiAdapter = onExecuteRecovered
+    ? undefined
+    : getProvider(env, new QuotaGuard(50_000, env.DB ? new D1QuotaRepository(env.DB) : memQuotaRepo));
 
   return manager.runRecoveryBatch(nowMs, `cron-${nowMs}`, limit, async (rec) => {
     const existingClaim = await store.getExecutionClaim(rec.idempotencyKey, rec.receiverAgent);
@@ -1867,10 +1870,16 @@ export async function runScheduledLifecycleRecovery(
       rec.idempotencyKey,
       rec.receiverAgent,
       async (signal) => {
-        if (!onExecuteRecovered) {
-          throw new Error('RECOVERY_DISPATCHER_UNAVAILABLE: No receiver execution dispatcher configured.');
+        if (onExecuteRecovered) {
+          await onExecuteRecovered(rec, signal);
+        } else {
+          await aiAdapter!.generate({
+            agentId: rec.receiverAgent,
+            prompt: `Recover delegated task message ${rec.messageId} (${rec.idempotencyKey})`,
+            idempotencyKey: rec.idempotencyKey,
+            signal,
+          });
         }
-        await onExecuteRecovered(rec, signal);
       },
       { leaseOwner: `cron-${nowMs}`, nowMs }
     );

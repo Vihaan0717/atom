@@ -488,4 +488,48 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
     expect((await store.get('msg-crash-ack'))?.state).toBe('acknowledged');
     db.close();
   });
+
+  it('aborts GeminiModelAdapter fetch when caller AbortSignal aborts', async () => {
+    const { GeminiModelAdapter } = await import('../src/core/aiAdapter');
+
+    let capturedSignal: AbortSignal | undefined;
+    let notifyFetch!: () => void;
+    const fetchCalled = new Promise<void>((r) => {
+      notifyFetch = r;
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+        capturedSignal = init?.signal ?? undefined;
+        notifyFetch();
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      })
+    );
+
+    const adapter = new GeminiModelAdapter(
+      { apiKey: 'test-gemini-key', model: 'gemini-2.0-flash' },
+      {
+        canConsumeAsync: async () => ({ allowed: true, snapshot: { remaining: 50000 } }),
+        recordUsageAsync: async () => ({}),
+      } as never
+    );
+    const ac = new AbortController();
+    const pending = adapter.generate({
+      agentId: 'developer',
+      prompt: 'Analyze code',
+      signal: ac.signal,
+    });
+
+    await fetchCalled;
+    ac.abort();
+    await expect(pending).rejects.toThrow();
+    expect(capturedSignal?.aborted).toBe(true);
+    vi.unstubAllGlobals();
+  });
 });
