@@ -8,6 +8,8 @@ export type LifecycleMessageState =
   | 'expired'
   | 'dead_lettered';
 
+export type ExecutionClaimStatus = 'claimed' | 'completed' | 'failed';
+
 export interface LifecycleMessageRecord {
   readonly messageId: string;
   readonly idempotencyKey: string;
@@ -18,21 +20,41 @@ export interface LifecycleMessageRecord {
   readonly maxRetries: number;
   readonly nextAttemptAtMs: number;
   readonly deadlineAtMs: number;
+  readonly leaseOwner?: string;
+  readonly leaseExpiresAtMs?: number;
   readonly lastError?: string;
+  readonly updatedAt: string;
+}
+
+export interface ExecutionClaimRecord {
+  readonly claimKey: string;
+  readonly idempotencyKey: string;
+  readonly agentId: AgentId;
+  readonly status: ExecutionClaimStatus;
+  readonly leaseOwner: string;
+  readonly leaseExpiresAtMs: number;
   readonly updatedAt: string;
 }
 
 export interface MessageLifecycleStore {
   upsert(record: LifecycleMessageRecord): Promise<void>;
   get(messageId: string): Promise<LifecycleMessageRecord | null>;
-  listRecoverable(nowMs: number): Promise<readonly LifecycleMessageRecord[]>;
+  claimRecoverable(workerId: string, nowMs: number, leaseDurationMs: number): Promise<readonly LifecycleMessageRecord[]>;
   listDeadLetters(): Promise<readonly LifecycleMessageRecord[]>;
-  claimExecution(idempotencyKey: string, agentId: AgentId): Promise<boolean>;
+  claimExecution(
+    idempotencyKey: string,
+    agentId: AgentId,
+    leaseOwner: string,
+    nowMs: number,
+    leaseDurationMs: number
+  ): Promise<boolean>;
+  completeExecution(idempotencyKey: string, agentId: AgentId, leaseOwner: string, nowMs: number): Promise<void>;
+  failExecution(idempotencyKey: string, agentId: AgentId, leaseOwner: string, nowMs: number): Promise<void>;
 }
 
 export class InMemoryMessageLifecycleStore implements MessageLifecycleStore {
   private readonly records = new Map<string, LifecycleMessageRecord>();
-  private readonly executedClaims = new Set<string>();
+  private readonly claims = new Map<string, ExecutionClaimRecord>();
 
   async upsert(record: LifecycleMessageRecord): Promise<void> {
     this.records.set(record.messageId, Object.freeze({ ...record }));
@@ -42,21 +64,273 @@ export class InMemoryMessageLifecycleStore implements MessageLifecycleStore {
     return this.records.get(messageId) ?? null;
   }
 
-  async listRecoverable(nowMs: number): Promise<readonly LifecycleMessageRecord[]> {
-    return Array.from(this.records.values()).filter(
-      (r) => (r.state === 'queued' || r.state === 'dispatched') && r.nextAttemptAtMs <= nowMs
-    );
+  async claimRecoverable(
+    workerId: string,
+    nowMs: number,
+    leaseDurationMs: number
+  ): Promise<readonly LifecycleMessageRecord[]> {
+    const claimed: LifecycleMessageRecord[] = [];
+    for (const r of this.records.values()) {
+      const isRecoverableState = r.state === 'queued' || r.state === 'dispatched';
+      const leaseExpired = r.leaseExpiresAtMs === undefined || r.leaseExpiresAtMs <= nowMs;
+      if (isRecoverableState && r.nextAttemptAtMs <= nowMs && leaseExpired) {
+        const updated: LifecycleMessageRecord = {
+          ...r,
+          leaseOwner: workerId,
+          leaseExpiresAtMs: nowMs + leaseDurationMs,
+          updatedAt: new Date(nowMs).toISOString(),
+        };
+        this.records.set(r.messageId, Object.freeze(updated));
+        claimed.push(updated);
+      }
+    }
+    return claimed;
   }
 
   async listDeadLetters(): Promise<readonly LifecycleMessageRecord[]> {
     return Array.from(this.records.values()).filter((r) => r.state === 'dead_lettered');
   }
 
-  async claimExecution(idempotencyKey: string, agentId: AgentId): Promise<boolean> {
+  async claimExecution(
+    idempotencyKey: string,
+    agentId: AgentId,
+    leaseOwner: string,
+    nowMs: number,
+    leaseDurationMs: number
+  ): Promise<boolean> {
     const claimKey = `${agentId}:${idempotencyKey}`;
-    if (this.executedClaims.has(claimKey)) return false;
-    this.executedClaims.add(claimKey);
+    const existing = this.claims.get(claimKey);
+    if (existing) {
+      if (existing.status === 'completed') return false;
+      if (existing.status === 'claimed' && existing.leaseExpiresAtMs > nowMs) return false;
+    }
+    this.claims.set(claimKey, {
+      claimKey,
+      idempotencyKey,
+      agentId,
+      status: 'claimed',
+      leaseOwner,
+      leaseExpiresAtMs: nowMs + leaseDurationMs,
+      updatedAt: new Date(nowMs).toISOString(),
+    });
     return true;
+  }
+
+  async completeExecution(
+    idempotencyKey: string,
+    agentId: AgentId,
+    leaseOwner: string,
+    nowMs: number
+  ): Promise<void> {
+    const claimKey = `${agentId}:${idempotencyKey}`;
+    const existing = this.claims.get(claimKey);
+    if (existing && existing.leaseOwner === leaseOwner) {
+      this.claims.set(claimKey, {
+        ...existing,
+        status: 'completed',
+        updatedAt: new Date(nowMs).toISOString(),
+      });
+    }
+  }
+
+  async failExecution(
+    idempotencyKey: string,
+    agentId: AgentId,
+    leaseOwner: string,
+    nowMs: number
+  ): Promise<void> {
+    const claimKey = `${agentId}:${idempotencyKey}`;
+    const existing = this.claims.get(claimKey);
+    if (existing && existing.leaseOwner === leaseOwner) {
+      this.claims.set(claimKey, {
+        ...existing,
+        status: 'failed',
+        updatedAt: new Date(nowMs).toISOString(),
+      });
+    }
+  }
+}
+
+export class D1MessageLifecycleStore implements MessageLifecycleStore {
+  constructor(private readonly db: D1Database) {}
+
+  async upsert(record: LifecycleMessageRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO message_lifecycle (
+           message_id, idempotency_key, sender_agent, receiver_agent, state,
+           attempts, max_retries, next_attempt_at_ms, deadline_at_ms,
+           lease_owner, lease_expires_at_ms, last_error, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(message_id) DO UPDATE SET
+           state = excluded.state,
+           attempts = excluded.attempts,
+           next_attempt_at_ms = excluded.next_attempt_at_ms,
+           lease_owner = excluded.lease_owner,
+           lease_expires_at_ms = excluded.lease_expires_at_ms,
+           last_error = excluded.last_error,
+           updated_at = excluded.updated_at`
+      )
+      .bind(
+        record.messageId,
+        record.idempotencyKey,
+        record.senderAgent,
+        record.receiverAgent,
+        record.state,
+        record.attempts,
+        record.maxRetries,
+        record.nextAttemptAtMs,
+        record.deadlineAtMs,
+        record.leaseOwner ?? null,
+        record.leaseExpiresAtMs ?? null,
+        record.lastError ?? null,
+        record.updatedAt
+      )
+      .run();
+  }
+
+  async get(messageId: string): Promise<LifecycleMessageRecord | null> {
+    const res = await this.db
+      .prepare(`SELECT * FROM message_lifecycle WHERE message_id = ? LIMIT 1`)
+      .bind(messageId)
+      .all<Record<string, unknown>>();
+    const row = res.results?.[0];
+    return row ? this.mapRow(row) : null;
+  }
+
+  async claimRecoverable(
+    workerId: string,
+    nowMs: number,
+    leaseDurationMs: number
+  ): Promise<readonly LifecycleMessageRecord[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT * FROM message_lifecycle
+         WHERE state IN ('queued', 'dispatched')
+           AND next_attempt_at_ms <= ?
+           AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms <= ?)`
+      )
+      .bind(nowMs, nowMs)
+      .all<Record<string, unknown>>();
+
+    const claimed: LifecycleMessageRecord[] = [];
+    const newExpiry = nowMs + leaseDurationMs;
+    const updatedAt = new Date(nowMs).toISOString();
+
+    for (const row of res.results ?? []) {
+      const msgId = String(row.message_id);
+      const upd = await this.db
+        .prepare(
+          `UPDATE message_lifecycle
+           SET lease_owner = ?, lease_expires_at_ms = ?, updated_at = ?
+           WHERE message_id = ?
+             AND state IN ('queued', 'dispatched')
+             AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms <= ?)`
+        )
+        .bind(workerId, newExpiry, updatedAt, msgId, nowMs)
+        .run();
+      if ((upd.meta?.changes ?? 0) === 1) {
+        claimed.push({
+          ...this.mapRow(row),
+          leaseOwner: workerId,
+          leaseExpiresAtMs: newExpiry,
+          updatedAt,
+        });
+      }
+    }
+    return claimed;
+  }
+
+  async listDeadLetters(): Promise<readonly LifecycleMessageRecord[]> {
+    const res = await this.db
+      .prepare(`SELECT * FROM message_lifecycle WHERE state = 'dead_lettered'`)
+      .all<Record<string, unknown>>();
+    return (res.results ?? []).map((r) => this.mapRow(r));
+  }
+
+  async claimExecution(
+    idempotencyKey: string,
+    agentId: AgentId,
+    leaseOwner: string,
+    nowMs: number,
+    leaseDurationMs: number
+  ): Promise<boolean> {
+    const claimKey = `${agentId}:${idempotencyKey}`;
+    const expiry = nowMs + leaseDurationMs;
+    const updatedAt = new Date(nowMs).toISOString();
+
+    const ins = await this.db
+      .prepare(
+        `INSERT OR IGNORE INTO execution_claims (
+           claim_key, idempotency_key, agent_id, status, lease_owner, lease_expires_at_ms, updated_at
+         ) VALUES (?, ?, ?, 'claimed', ?, ?, ?)`
+      )
+      .bind(claimKey, idempotencyKey, agentId, leaseOwner, expiry, updatedAt)
+      .run();
+
+    if ((ins.meta?.changes ?? 0) === 1) return true;
+
+    const upd = await this.db
+      .prepare(
+        `UPDATE execution_claims
+         SET status = 'claimed', lease_owner = ?, lease_expires_at_ms = ?, updated_at = ?
+         WHERE claim_key = ?
+           AND (status = 'failed' OR (status = 'claimed' AND lease_expires_at_ms <= ?))`
+      )
+      .bind(leaseOwner, expiry, updatedAt, claimKey, nowMs)
+      .run();
+
+    return (upd.meta?.changes ?? 0) === 1;
+  }
+
+  async completeExecution(
+    idempotencyKey: string,
+    agentId: AgentId,
+    leaseOwner: string,
+    nowMs: number
+  ): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE execution_claims
+         SET status = 'completed', updated_at = ?
+         WHERE claim_key = ? AND lease_owner = ?`
+      )
+      .bind(new Date(nowMs).toISOString(), `${agentId}:${idempotencyKey}`, leaseOwner)
+      .run();
+  }
+
+  async failExecution(
+    idempotencyKey: string,
+    agentId: AgentId,
+    leaseOwner: string,
+    nowMs: number
+  ): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE execution_claims
+         SET status = 'failed', updated_at = ?
+         WHERE claim_key = ? AND lease_owner = ?`
+      )
+      .bind(new Date(nowMs).toISOString(), `${agentId}:${idempotencyKey}`, leaseOwner)
+      .run();
+  }
+
+  private mapRow(row: Record<string, unknown>): LifecycleMessageRecord {
+    return {
+      messageId: String(row.message_id),
+      idempotencyKey: String(row.idempotency_key),
+      senderAgent: String(row.sender_agent) as AgentId,
+      receiverAgent: String(row.receiver_agent) as AgentId,
+      state: String(row.state) as LifecycleMessageState,
+      attempts: Number(row.attempts),
+      maxRetries: Number(row.max_retries),
+      nextAttemptAtMs: Number(row.next_attempt_at_ms),
+      deadlineAtMs: Number(row.deadline_at_ms),
+      leaseOwner: row.lease_owner ? String(row.lease_owner) : undefined,
+      leaseExpiresAtMs: row.lease_expires_at_ms != null ? Number(row.lease_expires_at_ms) : undefined,
+      lastError: row.last_error ? String(row.last_error) : undefined,
+      updatedAt: String(row.updated_at),
+    };
   }
 }
 
@@ -100,6 +374,9 @@ export class MessageLifecycleManager {
 
   async markDispatched(messageId: string, nowMs = Date.now()): Promise<LifecycleMessageRecord> {
     const existing = await this.requireRecord(messageId);
+    if (existing.state !== 'queued' && existing.state !== 'dispatched') {
+      throw new Error(`Invalid lifecycle transition: '${existing.state}' -> 'dispatched'.`);
+    }
     const updated: LifecycleMessageRecord = {
       ...existing,
       state: 'dispatched',
@@ -112,9 +389,30 @@ export class MessageLifecycleManager {
 
   async markAcknowledged(messageId: string, nowMs = Date.now()): Promise<LifecycleMessageRecord> {
     const existing = await this.requireRecord(messageId);
+    if (existing.state === 'expired' || existing.state === 'dead_lettered') {
+      throw new Error(`Invalid lifecycle transition: '${existing.state}' -> 'acknowledged'.`);
+    }
     const updated: LifecycleMessageRecord = {
       ...existing,
       state: 'acknowledged',
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+    await this.store.upsert(updated);
+    return updated;
+  }
+
+  async redriveDeadLetter(messageId: string, nowMs = Date.now()): Promise<LifecycleMessageRecord> {
+    const existing = await this.requireRecord(messageId);
+    if (existing.state !== 'dead_lettered') {
+      throw new Error(`Cannot redrive message in state '${existing.state}'.`);
+    }
+    const updated: LifecycleMessageRecord = {
+      ...existing,
+      state: 'queued',
+      attempts: 0,
+      nextAttemptAtMs: nowMs,
+      leaseOwner: undefined,
+      leaseExpiresAtMs: undefined,
       updatedAt: new Date(nowMs).toISOString(),
     };
     await this.store.upsert(updated);
@@ -161,11 +459,15 @@ export class MessageLifecycleManager {
     return retryable;
   }
 
-  async recoverPending(nowMs = Date.now()): Promise<{
+  async recoverPending(
+    nowMs = Date.now(),
+    workerId = `worker-${crypto.randomUUID()}`,
+    leaseDurationMs = 30_000
+  ): Promise<{
     ready: readonly LifecycleMessageRecord[];
     expired: readonly LifecycleMessageRecord[];
   }> {
-    const candidates = await this.store.listRecoverable(nowMs);
+    const candidates = await this.store.claimRecoverable(workerId, nowMs, leaseDurationMs);
     const ready: LifecycleMessageRecord[] = [];
     const expired: LifecycleMessageRecord[] = [];
 
@@ -186,17 +488,35 @@ export class MessageLifecycleManager {
     return { ready, expired };
   }
 
+  /**
+   * Lease-based idempotent execution guard:
+   * - Prevents concurrent duplicate execution while a lease is active.
+   * - Prevents re-execution after completion.
+   * - Allows recovery/retry if a previous execution threw or its lease expired.
+   * Note: External side effects inside `fn` must themselves be idempotent for end-to-end exactly-once semantics.
+   */
   async executeIdempotently<T>(
     idempotencyKey: string,
     agentId: AgentId,
-    fn: () => Promise<T>
+    fn: () => Promise<T>,
+    options?: { leaseOwner?: string; nowMs?: number; leaseDurationMs?: number }
   ): Promise<{ executed: boolean; result?: T }> {
-    const claimed = await this.store.claimExecution(idempotencyKey, agentId);
+    const leaseOwner = options?.leaseOwner ?? `exec-${crypto.randomUUID()}`;
+    const nowMs = options?.nowMs ?? Date.now();
+    const leaseDurationMs = options?.leaseDurationMs ?? 30_000;
+
+    const claimed = await this.store.claimExecution(idempotencyKey, agentId, leaseOwner, nowMs, leaseDurationMs);
     if (!claimed) {
       return { executed: false };
     }
-    const result = await fn();
-    return { executed: true, result };
+    try {
+      const result = await fn();
+      await this.store.completeExecution(idempotencyKey, agentId, leaseOwner, Date.now());
+      return { executed: true, result };
+    } catch (err) {
+      await this.store.failExecution(idempotencyKey, agentId, leaseOwner, Date.now());
+      throw err;
+    }
   }
 
   private async requireRecord(messageId: string): Promise<LifecycleMessageRecord> {

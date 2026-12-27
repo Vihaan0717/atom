@@ -1,5 +1,6 @@
 import type { AgentCommunicationBus } from './agentBus';
 import { AgentContextAuthority, type InterAgentProtocolRouter } from './interAgentProtocol';
+import type { MessageLifecycleManager } from './messageLifecycle';
 import type { AIProviderAdapter } from './aiAdapter';
 import type { CommanderService } from './commanderService';
 import type {
@@ -39,6 +40,7 @@ export class SwarmOrchestrator {
     private readonly skillRouter?: JarvisSkillRouter,
     private readonly protocolRouter?: InterAgentProtocolRouter,
     private readonly contextAuthority: AgentContextAuthority = new AgentContextAuthority(),
+    private readonly lifecycle?: MessageLifecycleManager,
   ) {}
 
   async execute(

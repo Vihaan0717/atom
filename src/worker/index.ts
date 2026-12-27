@@ -1,5 +1,10 @@
 import { AgentCommunicationBus } from '../core/agentBus';
 import {
+  D1MessageLifecycleStore,
+  InMemoryMessageLifecycleStore,
+  MessageLifecycleManager,
+} from '../core/messageLifecycle';
+import {
   AgentContextAuthority,
   D1ProtocolAuditRepository,
   InMemoryProtocolAuditRepository,
@@ -138,6 +143,7 @@ const memBrowserObsRepo = new InMemoryBrowserObservationRepository();
 const memEvalRepo = new InMemoryEvaluationRepository();
 const memKnowledgeRepo = new InMemoryKnowledgeMemoryRepository();
 const memProtocolAuditRepo = new InMemoryProtocolAuditRepository();
+const memLifecycleStore = new InMemoryMessageLifecycleStore();
 const protocolContextAuthority = new AgentContextAuthority();
 const cap03ToolRegistry = new Cap03ToolRegistry();
 const quotaGuard = new QuotaGuard(50_000, memQuotaRepo);
@@ -282,7 +288,9 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   }
 
   const repos = getRepositories(env);
-  const bus = new AgentCommunicationBus(repos.messages);
+  const lifecycleStore = env.DB ? new D1MessageLifecycleStore(env.DB) : memLifecycleStore;
+  const lifecycleManager = new MessageLifecycleManager(lifecycleStore);
+  const bus = new AgentCommunicationBus(repos.messages, lifecycleManager);
   let protocolSecret: string;
   try {
     protocolSecret = resolveProtocolSecret(env);
@@ -367,6 +375,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
       reqSkillRouter,
       protocolRouter,
       protocolContextAuthority,
+      lifecycleManager,
     );
     const result = await orchestrator.execute(existing.description);
     return json(result, 200);
@@ -403,6 +412,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
       reqSkillRouter,
       protocolRouter,
       protocolContextAuthority,
+      lifecycleManager,
     );
     const upstreamTaskIds = Array.isArray(body.upstreamTaskIds)
       ? body.upstreamTaskIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)

@@ -1,4 +1,5 @@
 import { getAgentById } from './agentRegistry';
+import type { MessageLifecycleManager } from './messageLifecycle';
 import type {
   AgentMessageRecord,
   AgentMessageRepository,
@@ -41,7 +42,10 @@ export interface DispatchMessageInput {
  * Validates sender/receiver, message type, payload, and idempotency.
  */
 export class AgentCommunicationBus {
-  constructor(private readonly repo: AgentMessageRepository) {}
+  constructor(
+    private readonly repo: AgentMessageRepository,
+    private readonly lifecycle?: MessageLifecycleManager
+  ) {}
 
   async dispatch(input: DispatchMessageInput): Promise<{ saved: boolean; message: AgentMessageRecord }> {
     if (!getAgentById(input.senderAgent)) {
@@ -82,6 +86,16 @@ export class AgentCommunicationBus {
 
     const result = await this.repo.save(record);
     if (result.saved) {
+      if (this.lifecycle) {
+        await this.lifecycle.enqueue({
+          messageId: record.id,
+          idempotencyKey: record.idempotencyKey,
+          senderAgent: record.senderAgent,
+          receiverAgent: record.receiverAgent,
+          deadlineAtMs: Date.now() + 30_000,
+        });
+        await this.lifecycle.markDispatched(record.id);
+      }
       await this.repo.markDelivered(record.id);
       record.status = 'delivered';
       record.deliveredAt = new Date().toISOString();
