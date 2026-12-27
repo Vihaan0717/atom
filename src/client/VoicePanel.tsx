@@ -165,6 +165,7 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({
     synthesisAbortRef.current = abortController;
 
     setProcessing(true);
+    setErrorMessage(null);
     setTranscript(text);
     try {
       const turn = await sessionRef.current!.handleUserTurn(text);
@@ -186,6 +187,10 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({
         await playAudioBytes(ttsResult.audioData, controllerRef.current ?? undefined).catch(() => undefined);
       }
       onTranscriptSubmit?.(text);
+    } catch (err) {
+      if (generation === synthesisGenerationRef.current && !abortController.signal.aborted) {
+        setErrorMessage((err as Error).message || 'Speech synthesis failed.');
+      }
     } finally {
       if (synthesisAbortRef.current === abortController) {
         synthesisAbortRef.current = null;
