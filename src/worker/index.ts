@@ -1844,7 +1844,12 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   return json({ error: 'Not Found' }, 404);
 }
 
-export async function runScheduledLifecycleRecovery(env: Env, nowMs = Date.now(), limit = 20) {
+export async function runScheduledLifecycleRecovery(
+  env: Env,
+  nowMs = Date.now(),
+  limit = 20,
+  onExecuteRecovered?: (rec: import('../core/messageLifecycle').LifecycleMessageRecord, signal: AbortSignal) => Promise<void>
+) {
   if (env.AEGIS_ENV === 'production' && !env.DB) {
     throw new Error('BLOCKED_CONFIGURATION: D1 database (DB) is required for scheduled lifecycle recovery in production.');
   }
@@ -1852,7 +1857,21 @@ export async function runScheduledLifecycleRecovery(env: Env, nowMs = Date.now()
   const store = env.DB ? new D1MessageLifecycleStore(env.DB) : memLifecycleStore;
   const manager = new MessageLifecycleManager(store);
   return manager.runRecoveryBatch(nowMs, `cron-${nowMs}`, limit, async (rec) => {
-    await repos.messages.markDelivered(rec.messageId);
+    const guarded = await manager.executeIdempotently(
+      rec.idempotencyKey,
+      rec.receiverAgent,
+      async (signal) => {
+        if (onExecuteRecovered) {
+          await onExecuteRecovered(rec, signal);
+        } else {
+          await repos.messages.markDelivered(rec.messageId);
+        }
+      },
+      { leaseOwner: `cron-${nowMs}`, nowMs }
+    );
+    if (guarded.executed) {
+      await manager.markAcknowledged(rec.messageId, Date.now());
+    }
   });
 }
 

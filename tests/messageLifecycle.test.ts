@@ -388,4 +388,43 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
     expect(await store.renewExecution('idem-renew', 'developer', 'owner-1', t0 + 2100, 1000)).toBe(false);
     db.close();
   });
+
+  it('aborts and throws LEASE_LOST when heartbeat renewal fails after lease takeover', async () => {
+    const store = new InMemoryMessageLifecycleStore();
+    const mgr = new MessageLifecycleManager(store);
+    const t0 = 8_000_000;
+
+    let notifyLost!: () => void;
+    const lostPromise = new Promise<void>((r) => {
+      notifyLost = r;
+    });
+    const reasons: string[] = [];
+
+    // Force renewal to fail (simulating takeover)
+    vi.spyOn(store, 'renewExecution').mockResolvedValue(false);
+
+    await expect(
+      mgr.executeIdempotently(
+        'idem-lost',
+        'developer',
+        async (signal) => {
+          await lostPromise;
+          expect(signal.aborted).toBe(true);
+          return 'should-not-succeed';
+        },
+        {
+          leaseOwner: 'stale-owner',
+          nowMs: t0,
+          leaseDurationMs: 150,
+          heartbeatIntervalMs: 20,
+          onLeaseLost: (reason) => {
+            reasons.push(reason);
+            notifyLost();
+          },
+        }
+      )
+    ).rejects.toThrow(/LEASE_LOST/);
+
+    expect(reasons.length).toBe(1);
+  });
 });

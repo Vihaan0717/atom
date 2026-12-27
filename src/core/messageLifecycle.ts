@@ -60,7 +60,7 @@ export interface MessageLifecycleStore {
     nowMs: number,
     leaseDurationMs: number
   ): Promise<boolean>;
-  completeExecution(idempotencyKey: string, agentId: AgentId, leaseOwner: string, nowMs: number): Promise<void>;
+  completeExecution(idempotencyKey: string, agentId: AgentId, leaseOwner: string, nowMs: number): Promise<boolean>;
   failExecution(idempotencyKey: string, agentId: AgentId, leaseOwner: string, nowMs: number): Promise<void>;
 }
 
@@ -155,16 +155,18 @@ export class InMemoryMessageLifecycleStore implements MessageLifecycleStore {
     agentId: AgentId,
     leaseOwner: string,
     nowMs: number
-  ): Promise<void> {
+  ): Promise<boolean> {
     const claimKey = `${agentId}:${idempotencyKey}`;
     const existing = this.claims.get(claimKey);
-    if (existing && existing.leaseOwner === leaseOwner) {
+    if (existing && existing.status === 'claimed' && existing.leaseOwner === leaseOwner) {
       this.claims.set(claimKey, {
         ...existing,
         status: 'completed',
         updatedAt: new Date(nowMs).toISOString(),
       });
+      return true;
     }
+    return false;
   }
 
   async failExecution(
@@ -244,6 +246,7 @@ export class D1MessageLifecycleStore implements MessageLifecycleStore {
          WHERE state IN ('queued', 'dispatched')
            AND next_attempt_at_ms <= ?
            AND (lease_expires_at_ms IS NULL OR lease_expires_at_ms <= ?)
+         ORDER BY next_attempt_at_ms ASC, message_id ASC
          LIMIT ?`
       )
       .bind(nowMs, nowMs, limit)
@@ -342,15 +345,16 @@ export class D1MessageLifecycleStore implements MessageLifecycleStore {
     agentId: AgentId,
     leaseOwner: string,
     nowMs: number
-  ): Promise<void> {
-    await this.db
+  ): Promise<boolean> {
+    const res = await this.db
       .prepare(
         `UPDATE execution_claims
          SET status = 'completed', updated_at = ?
-         WHERE claim_key = ? AND lease_owner = ?`
+         WHERE claim_key = ? AND status = 'claimed' AND lease_owner = ?`
       )
       .bind(new Date(nowMs).toISOString(), `${agentId}:${idempotencyKey}`, leaseOwner)
       .run();
+    return (res.meta?.changes ?? 0) === 1;
   }
 
   async failExecution(
@@ -589,12 +593,13 @@ export class MessageLifecycleManager {
   async executeIdempotently<T>(
     idempotencyKey: string,
     agentId: AgentId,
-    fn: () => Promise<T>,
+    fn: (signal: AbortSignal) => Promise<T>,
     options?: {
       leaseOwner?: string;
       nowMs?: number;
       leaseDurationMs?: number;
       heartbeatIntervalMs?: number;
+      onLeaseLost?: (reason: string) => void;
     }
   ): Promise<{ executed: boolean; result?: T }> {
     const leaseOwner = options?.leaseOwner ?? `exec-${crypto.randomUUID()}`;
@@ -606,16 +611,43 @@ export class MessageLifecycleManager {
     if (!claimed) {
       return { executed: false };
     }
+
+    const leaseAbort = new AbortController();
+    let leaseLost = false;
+    let leaseLossReason = '';
+    const markLeaseLost = (reason: string) => {
+      if (leaseLost) return;
+      leaseLost = true;
+      leaseLossReason = reason;
+      leaseAbort.abort();
+      options?.onLeaseLost?.(reason);
+    };
+
     const timer = setInterval(() => {
-      void this.store.renewExecution(idempotencyKey, agentId, leaseOwner, Date.now(), leaseDurationMs).catch(() => undefined);
+      void this.store
+        .renewExecution(idempotencyKey, agentId, leaseOwner, Date.now(), leaseDurationMs)
+        .then((renewed) => {
+          if (!renewed) markLeaseLost('Execution lease renewal rejected (taken over or expired).');
+        })
+        .catch((err) => {
+          markLeaseLost(`Execution lease renewal error: ${(err as Error).message}`);
+        });
     }, heartbeatIntervalMs);
 
     try {
-      const result = await fn();
-      await this.store.completeExecution(idempotencyKey, agentId, leaseOwner, Date.now());
+      const result = await fn(leaseAbort.signal);
+      if (leaseLost) {
+        throw new Error(`LEASE_LOST: ${leaseLossReason}`);
+      }
+      const completed = await this.store.completeExecution(idempotencyKey, agentId, leaseOwner, Date.now());
+      if (!completed) {
+        throw new Error('LEASE_LOST: Failed final ownership check on completeExecution.');
+      }
       return { executed: true, result };
     } catch (err) {
-      await this.store.failExecution(idempotencyKey, agentId, leaseOwner, Date.now());
+      if (!leaseLost) {
+        await this.store.failExecution(idempotencyKey, agentId, leaseOwner, Date.now());
+      }
       throw err;
     } finally {
       clearInterval(timer);
