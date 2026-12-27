@@ -1,4 +1,5 @@
 import type { AgentCommunicationBus } from './agentBus';
+import type { InterAgentProtocolRouter } from './interAgentProtocol';
 import type { AIProviderAdapter } from './aiAdapter';
 import type { CommanderService } from './commanderService';
 import type {
@@ -36,6 +37,7 @@ export class SwarmOrchestrator {
     private readonly agentRuns: AgentRunRepository,
     private readonly decisions: DecisionRepository,
     private readonly skillRouter?: JarvisSkillRouter,
+    private readonly protocolRouter?: InterAgentProtocolRouter,
   ) {}
 
   async execute(
@@ -109,15 +111,29 @@ export class SwarmOrchestrator {
     for (const step of plan.steps) {
       if (step.agentId === 'auditor') continue;
 
-      await this.bus.dispatch({
-        taskId,
-        workflowId,
-        senderAgent: 'commander',
-        receiverAgent: step.agentId,
-        messageType: 'task.assigned',
-        payload: { objective: prompt, expected_output: step.action },
-        idempotencyKey: `${workflowId}:commander:${step.agentId}:step-${step.step}`,
-      });
+      if (this.protocolRouter) {
+        await this.protocolRouter.sendDelegationFromContext(
+          { agentId: 'commander', authenticated: true },
+          {
+            taskId,
+            workflowId,
+            receiverAgent: step.agentId,
+            messageType: 'task.assigned',
+            payload: { objective: prompt, expected_output: step.action },
+            idempotencyKey: `${workflowId}:commander:${step.agentId}:step-${step.step}`,
+          }
+        );
+      } else {
+        await this.bus.dispatch({
+          taskId,
+          workflowId,
+          senderAgent: 'commander',
+          receiverAgent: step.agentId,
+          messageType: 'task.assigned',
+          payload: { objective: prompt, expected_output: step.action },
+          idempotencyKey: `${workflowId}:commander:${step.agentId}:step-${step.step}`,
+        });
+      }
 
       const basePrompt = `${step.action}: ${prompt}`;
       let executionPrompt = basePrompt;

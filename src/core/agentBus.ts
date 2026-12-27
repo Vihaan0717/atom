@@ -25,6 +25,7 @@ const VALID_MESSAGE_TYPES = new Set<AgentMessageType>([
 const SENSITIVE_KEY_PATTERN = /(password|pin|upi|secret|token|api_key|bank_account|card_number)/i;
 
 export interface DispatchMessageInput {
+  messageId?: string;
   taskId: string;
   workflowId: string;
   senderAgent: AgentId;
@@ -62,7 +63,7 @@ export class AgentCommunicationBus {
       }
     }
 
-    const id = `msg-${crypto.randomUUID()}`;
+    const id = input.messageId ?? `msg-${crypto.randomUUID()}`;
     const record: AgentMessageRecord = {
       id,
       taskId: input.taskId,

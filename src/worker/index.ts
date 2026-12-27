@@ -1,4 +1,5 @@
 import { AgentCommunicationBus } from '../core/agentBus';
+import { InterAgentProtocolRouter } from '../core/interAgentProtocol';
 import { D1MemoryRecallRepository } from '../core/d1MemoryRecallRepository';
 import { MemoryApprovalAuthority, MemoryFirstRecall } from '../core/memoryFirstRecall';
 import { TrustedOwnerApprovalGateway } from '../core/ownerApprovalGateway';
@@ -273,6 +274,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
 
   const repos = getRepositories(env);
   const bus = new AgentCommunicationBus(repos.messages);
+  const protocolRouter = new InterAgentProtocolRouter(bus, env.MEMORY_APPROVAL_SECRET ?? 'aegis-dev-protocol-secret');
 
   if (path === '/api/agents' && request.method === 'GET') {
     return json({ agents: getAllAgents() });
@@ -334,6 +336,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
       repos.runs,
       repos.decisions,
       reqSkillRouter,
+      protocolRouter,
     );
     const result = await orchestrator.execute(existing.description);
     return json(result, 200);
@@ -368,6 +371,7 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
       repos.runs,
       repos.decisions,
       reqSkillRouter,
+      protocolRouter,
     );
     const upstreamTaskIds = Array.isArray(body.upstreamTaskIds)
       ? body.upstreamTaskIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)

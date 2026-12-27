@@ -1,6 +1,6 @@
 import { getAgentById, getAllAgents } from './agentRegistry';
 import type { AgentCommunicationBus } from './agentBus';
-import type { AgentMessageType } from './repositories';
+import type { AgentMessageRecord, AgentMessageType } from './repositories';
 import type { AgentDefinition, AgentId } from './types';
 
 export const PROTOCOL_VERSION = '2.0' as const;
@@ -51,6 +51,17 @@ export function canAgentAcceptDelegation(
   if (!receiver) return { allowed: false, reason: `Unknown receiver agent: '${receiverAgent}'.` };
   if (senderAgent === receiverAgent) {
     return { allowed: false, reason: 'Self-delegation is not permitted.' };
+  }
+
+  if (
+    sender.authorityTier !== 'executive' &&
+    sender.authorityTier !== 'orchestrator' &&
+    !sender.capabilities.includes('delegation')
+  ) {
+    return {
+      allowed: false,
+      reason: `Agent '${senderAgent}' lacks 'delegation' capability.`,
+    };
   }
 
   if (sender.authorityTier === 'specialist' && (receiver.authorityTier === 'executive' || receiver.authorityTier === 'orchestrator')) {
@@ -114,12 +125,22 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+export interface AgentExecutionContext {
+  readonly agentId: AgentId;
+  readonly authenticated: true;
+}
+
+export async function deriveAgentSigningKey(masterSecret: string, agentId: AgentId): Promise<string> {
+  return computeHmacHex(`agent-identity:${agentId}`, masterSecret);
+}
+
 export async function signEnvelope(
   envelope: Omit<AgentProtocolEnvelope, 'signature'>,
   secret: string
 ): Promise<AgentProtocolEnvelope> {
   if (!secret) throw new Error('Protocol signing secret is required.');
-  const signature = await computeHmacHex(canonicalPayload(envelope), secret);
+  const agentKey = await deriveAgentSigningKey(secret, envelope.senderAgent);
+  const signature = await computeHmacHex(canonicalPayload(envelope), agentKey);
   return { ...envelope, signature };
 }
 
@@ -139,11 +160,46 @@ export async function verifyEnvelope(
     return { valid: false, reason: 'Protocol verification secret is missing.' };
   }
   const { signature, ...unsigned } = envelope;
-  const expected = await computeHmacHex(canonicalPayload(unsigned), secret);
+  const agentKey = await deriveAgentSigningKey(secret, envelope.senderAgent);
+  const expected = await computeHmacHex(canonicalPayload(unsigned), agentKey);
   if (!constantTimeEqual(signature, expected)) {
     return { valid: false, reason: 'Invalid envelope signature.' };
   }
   return { valid: true };
+}
+
+export function reconstructEnvelopeFromRecord(record: AgentMessageRecord): AgentProtocolEnvelope | null {
+  const p = record.payload;
+  if (
+    typeof p._protocolVersion !== 'string' ||
+    typeof p._messageId !== 'string' ||
+    typeof p._issuedAt !== 'string' ||
+    typeof p._deadlineAt !== 'string' ||
+    typeof p._signature !== 'string'
+  ) {
+    return null;
+  }
+  const cleanPayload: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(p)) {
+    if (!k.startsWith('_')) {
+      cleanPayload[k] = v;
+    }
+  }
+  return {
+    protocolVersion: p._protocolVersion as typeof PROTOCOL_VERSION,
+    messageId: p._messageId,
+    correlationId: record.correlationId,
+    idempotencyKey: record.idempotencyKey,
+    taskId: record.taskId,
+    workflowId: record.workflowId,
+    senderAgent: record.senderAgent,
+    receiverAgent: record.receiverAgent,
+    messageType: record.messageType,
+    payload: cleanPayload,
+    issuedAt: p._issuedAt,
+    deadlineAt: p._deadlineAt,
+    signature: p._signature,
+  };
 }
 
 export interface SendDelegationInput {
@@ -192,7 +248,7 @@ export class InterAgentProtocolRouter {
       messageId,
       correlationId,
       idempotencyKey:
-        input.idempotencyKey ?? `${input.workflowId}:${input.senderAgent}:${input.receiverAgent}:${messageId}`,
+        input.idempotencyKey ?? `${input.workflowId}:${input.senderAgent}:${input.receiverAgent}:${input.messageType}:${input.taskId}`,
       taskId: input.taskId,
       workflowId: input.workflowId,
       senderAgent: input.senderAgent,
@@ -207,6 +263,7 @@ export class InterAgentProtocolRouter {
 
     try {
       const dispatchRes = await this.bus.dispatch({
+        messageId: envelope.messageId,
         taskId: envelope.taskId,
         workflowId: envelope.workflowId,
         senderAgent: envelope.senderAgent,
@@ -215,6 +272,8 @@ export class InterAgentProtocolRouter {
         payload: {
           ...envelope.payload,
           _protocolVersion: envelope.protocolVersion,
+          _messageId: envelope.messageId,
+          _issuedAt: envelope.issuedAt,
           _deadlineAt: envelope.deadlineAt,
           _signature: envelope.signature,
         },
@@ -234,6 +293,27 @@ export class InterAgentProtocolRouter {
       this.recordAudit(messageId, correlationId, input.senderAgent, input.receiverAgent, 'failed', reason);
       return { accepted: false, reason };
     }
+  }
+
+  async sendDelegationFromContext(
+    ctx: AgentExecutionContext,
+    input: Omit<SendDelegationInput, 'senderAgent'>
+  ) {
+    if (!ctx.authenticated) {
+      throw new Error('Unauthenticated sender context.');
+    }
+    return this.sendDelegation({ ...input, senderAgent: ctx.agentId });
+  }
+
+  async acknowledgeWithContext(
+    ctx: AgentExecutionContext,
+    envelope: AgentProtocolEnvelope,
+    nowMs: number = Date.now()
+  ) {
+    if (!ctx.authenticated) {
+      return { ok: false, reason: 'Unauthenticated receiver context.' };
+    }
+    return this.acknowledge(envelope, ctx.agentId, nowMs);
   }
 
   async acknowledge(
@@ -265,8 +345,10 @@ export class InterAgentProtocolRouter {
   }
 
   getAuditTrail(correlationId?: string): readonly ProtocolAuditEntry[] {
-    if (!correlationId) return [...this.auditLog];
-    return this.auditLog.filter((entry) => entry.correlationId === correlationId);
+    const entries = correlationId
+      ? this.auditLog.filter((entry) => entry.correlationId === correlationId)
+      : this.auditLog;
+    return entries.map((entry) => Object.freeze({ ...entry }));
   }
 
   private recordAudit(
@@ -277,15 +359,17 @@ export class InterAgentProtocolRouter {
     action: ProtocolAuditEntry['action'],
     reason?: string
   ): void {
-    this.auditLog.push({
-      auditId: `audit-${crypto.randomUUID()}`,
-      messageId,
-      correlationId,
-      senderAgent,
-      receiverAgent,
-      action,
-      reason,
-      timestamp: new Date().toISOString(),
-    });
+    this.auditLog.push(
+      Object.freeze({
+        auditId: `audit-${crypto.randomUUID()}`,
+        messageId,
+        correlationId,
+        senderAgent,
+        receiverAgent,
+        action,
+        reason,
+        timestamp: new Date().toISOString(),
+      })
+    );
   }
 }
