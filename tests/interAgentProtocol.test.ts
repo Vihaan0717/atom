@@ -205,7 +205,7 @@ describe('Milestone 02.0.2 — Protocol Security & Delivery Integrity', () => {
           bind(...args: unknown[]) {
             return {
               async run() {
-                if (sql.includes('INSERT INTO protocol_audit_log')) {
+                if (sql.includes('INTO protocol_audit_log')) {
                   auditRows.push({
                     audit_id: args[0],
                     message_id: args[1],
@@ -407,6 +407,93 @@ describe('Milestone 02.0.2 — Protocol Security & Delivery Integrity', () => {
     const freshAuditRepo = new D1ProtocolAuditRepository(sqliteD1);
     const persistedTrail = await freshAuditRepo.listByCorrelation('corr-sqlite');
     expect(persistedTrail.map((e) => e.action)).toEqual(['dispatched', 'acknowledged']);
+    db.close();
+  });
+
+  it('converges on exactly one acknowledged audit row under concurrent ack + recovery race on SQLite', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const { DatabaseSync } = await import('node:sqlite');
+
+    const db = new DatabaseSync(':memory:');
+    db.exec(readFileSync(resolve(process.cwd(), 'migrations/0014_protocol_audit_and_acknowledgements.sql'), 'utf8'));
+    db.exec(readFileSync(resolve(process.cwd(), 'migrations/0015_protocol_audit_acknowledged_unique.sql'), 'utf8'));
+
+    const sqliteD1 = {
+      prepare(sql: string) {
+        return {
+          bind(...args: unknown[]) {
+            return {
+              async run() {
+                const info = db.prepare(sql).run(...(args as never[]));
+                return { meta: { changes: Number(info.changes ?? 0) } };
+              },
+              async all() {
+                return { results: db.prepare(sql).all(...(args as never[])) };
+              },
+            };
+          },
+          async all() {
+            return { results: db.prepare(sql).all() };
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    const repo = new InMemoryAgentMessageRepository();
+    const bus = new AgentCommunicationBus(repo);
+    const authority = new AgentContextAuthority();
+    const devCtx = authority.issueContext('developer');
+
+    const audit1 = new D1ProtocolAuditRepository(sqliteD1);
+    const router1 = new InterAgentProtocolRouter(bus, SECRET, audit1, authority);
+    const res = await router1.sendDelegationFromContext(authority.issueContext('commander'), {
+      taskId: 'task-race',
+      workflowId: 'wf-race',
+      receiverAgent: 'developer',
+      messageType: 'task.assigned',
+      payload: { target: 'race' },
+      correlationId: 'corr-race',
+    });
+    expect(res.accepted).toBe(true);
+
+    // Pause router1 after tryAcknowledge() succeeds, before append() runs
+    let notifyAckAcquired!: () => void;
+    const ackAcquired = new Promise<void>((r) => {
+      notifyAckAcquired = r;
+    });
+    let releaseAppend!: () => void;
+    const appendReleased = new Promise<void>((r) => {
+      releaseAppend = r;
+    });
+
+    const origAppend = audit1.append.bind(audit1);
+    vi.spyOn(audit1, 'append').mockImplementationOnce(async (entry) => {
+      notifyAckAcquired();
+      await appendReleased;
+      return origAppend(entry);
+    });
+
+    const firstAckPromise = router1.acknowledgeWithContext(devCtx, res.envelope!);
+    await ackAcquired;
+
+    // Second router instance attempts recovery during the pause
+    const audit2 = new D1ProtocolAuditRepository(sqliteD1);
+    const router2 = new InterAgentProtocolRouter(bus, SECRET, audit2, authority);
+    const secondAck = await router2.acknowledgeWithContext(devCtx, res.envelope!);
+    expect(secondAck.ok).toBe(false);
+
+    releaseAppend();
+    const firstAck = await firstAckPromise;
+    expect(firstAck.ok).toBe(true);
+
+    const ackCount = db.prepare('SELECT COUNT(*) AS cnt FROM protocol_acknowledgements').get() as { cnt: number };
+    const auditAckCount = db
+      .prepare("SELECT COUNT(*) AS cnt FROM protocol_audit_log WHERE message_id = ? AND action = 'acknowledged'")
+      .get(res.envelope!.messageId) as { cnt: number };
+
+    expect(ackCount.cnt).toBe(1);
+    expect(auditAckCount.cnt).toBe(1);
     db.close();
   });
 });

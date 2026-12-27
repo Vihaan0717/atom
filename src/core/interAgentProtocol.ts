@@ -44,6 +44,12 @@ export class InMemoryProtocolAuditRepository implements ProtocolAuditRepository 
   private readonly acknowledged = new Set<string>();
 
   async append(entry: ProtocolAuditEntry): Promise<void> {
+    if (
+      entry.action === 'acknowledged' &&
+      this.entries.some((e) => e.messageId === entry.messageId && e.action === 'acknowledged')
+    ) {
+      return;
+    }
     this.entries.push(Object.freeze({ ...entry }));
   }
 
@@ -69,11 +75,14 @@ export class D1ProtocolAuditRepository implements ProtocolAuditRepository {
   constructor(private readonly db: D1Database) {}
 
   async append(entry: ProtocolAuditEntry): Promise<void> {
+    const insertSql =
+      entry.action === 'acknowledged'
+        ? `INSERT OR IGNORE INTO protocol_audit_log (audit_id, message_id, correlation_id, sender_agent, receiver_agent, action, reason, timestamp)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        : `INSERT INTO protocol_audit_log (audit_id, message_id, correlation_id, sender_agent, receiver_agent, action, reason, timestamp)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
     await this.db
-      .prepare(
-        `INSERT INTO protocol_audit_log (audit_id, message_id, correlation_id, sender_agent, receiver_agent, action, reason, timestamp)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      )
+      .prepare(insertSql)
       .bind(
         entry.auditId,
         entry.messageId,
