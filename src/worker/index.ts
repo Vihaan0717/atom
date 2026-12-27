@@ -1844,12 +1844,22 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   return json({ error: 'Not Found' }, 404);
 }
 
+export async function runScheduledLifecycleRecovery(env: Env, nowMs = Date.now()) {
+  if (env.AEGIS_ENV === 'production' && !env.DB) {
+    throw new Error('BLOCKED_CONFIGURATION: D1 database (DB) is required for scheduled lifecycle recovery in production.');
+  }
+  const store = env.DB ? new D1MessageLifecycleStore(env.DB) : memLifecycleStore;
+  const manager = new MessageLifecycleManager(store);
+  return manager.runRecoveryBatch(nowMs, `cron-${nowMs}`, 20);
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     return handleRequest(request, env);
   },
-  async scheduled(controller: ScheduledController, _env: Env): Promise<void> {
+  async scheduled(controller: ScheduledController, env: Env): Promise<void> {
     const windowKey = new Date(controller.scheduledTime).toISOString().slice(0, 13);
     automationService.runJobIdempotent('job-daily-health', windowKey);
+    await runScheduledLifecycleRecovery(env, controller.scheduledTime);
   },
 };

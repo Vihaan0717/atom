@@ -346,6 +346,10 @@ export class MessageLifecycleManager {
     private readonly maxBackoffMs = 5_000
   ) {}
 
+  async get(messageId: string): Promise<LifecycleMessageRecord | null> {
+    return this.store.get(messageId);
+  }
+
   async enqueue(params: {
     messageId: string;
     idempotencyKey: string;
@@ -486,6 +490,39 @@ export class MessageLifecycleManager {
       }
     }
     return { ready, expired };
+  }
+
+  async runRecoveryBatch(
+    nowMs = Date.now(),
+    workerId = `worker-${crypto.randomUUID()}`,
+    limit = 20,
+    onRedispatch?: (record: LifecycleMessageRecord) => Promise<void>
+  ): Promise<{
+    redispatched: number;
+    expired: number;
+    failed: number;
+  }> {
+    const { ready, expired } = await this.recoverPending(nowMs, workerId);
+    const batch = ready.slice(0, Math.max(0, limit));
+    let redispatched = 0;
+    let failed = 0;
+
+    for (const rec of batch) {
+      try {
+        if (onRedispatch) {
+          await onRedispatch(rec);
+        }
+        if (rec.state === 'queued') {
+          await this.markDispatched(rec.messageId, nowMs);
+        }
+        redispatched += 1;
+      } catch (err) {
+        await this.recordFailure(rec.messageId, (err as Error).message, nowMs);
+        failed += 1;
+      }
+    }
+
+    return { redispatched, expired: expired.length, failed };
   }
 
   /**

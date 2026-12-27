@@ -225,4 +225,102 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
     expect(persisted?.state).toBe('dispatched');
     db.close();
   });
+
+  it('enforces D1 execution-claim concurrency, lease takeover, and stale-owner rejection on SQLite', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const { DatabaseSync } = await import('node:sqlite');
+
+    const db = new DatabaseSync(':memory:');
+    db.exec(readFileSync(resolve(process.cwd(), 'migrations/0016_message_lifecycle.sql'), 'utf8'));
+
+    const sqliteD1 = {
+      prepare(sql: string) {
+        return {
+          bind(...args: unknown[]) {
+            return {
+              async run() {
+                const info = db.prepare(sql).run(...(args as never[]));
+                return { meta: { changes: Number(info.changes ?? 0) } };
+              },
+              async all() {
+                return { results: db.prepare(sql).all(...(args as never[])) };
+              },
+            };
+          },
+          async all() {
+            return { results: db.prepare(sql).all() };
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    const s1 = new D1MessageLifecycleStore(sqliteD1);
+    const s2 = new D1MessageLifecycleStore(sqliteD1);
+    const t0 = 6_000_000;
+
+    // Concurrent claimExecution from separate D1 store instances
+    const [c1, c2] = await Promise.all([
+      s1.claimExecution('idem-d1-claim', 'developer', 'worker-1', t0, 1000),
+      s2.claimExecution('idem-d1-claim', 'developer', 'worker-2', t0, 1000),
+    ]);
+    expect([c1, c2].filter(Boolean).length).toBe(1);
+
+    // Expired lease allows takeover by worker-new
+    const takenOver = await s2.claimExecution('idem-d1-claim', 'developer', 'worker-new', t0 + 1500, 1000);
+    expect(takenOver).toBe(true);
+
+    // Old lease owner cannot complete or fail after takeover
+    await s1.completeExecution('idem-d1-claim', 'developer', 'worker-1', t0 + 1600);
+    await s1.failExecution('idem-d1-claim', 'developer', 'worker-2', t0 + 1600);
+    const rowAfterStale = db
+      .prepare("SELECT status, lease_owner FROM execution_claims WHERE claim_key = 'developer:idem-d1-claim'")
+      .get() as { status: string; lease_owner: string };
+    expect(rowAfterStale.status).toBe('claimed');
+    expect(rowAfterStale.lease_owner).toBe('worker-new');
+
+    // New owner completes -> cannot be reclaimed
+    await s2.completeExecution('idem-d1-claim', 'developer', 'worker-new', t0 + 1700);
+    expect(await s1.claimExecution('idem-d1-claim', 'developer', 'worker-3', t0 + 5000, 1000)).toBe(false);
+    db.close();
+  });
+
+  it('reconciles AgentCommunicationBus partial dispatch failure on retry and runs bounded scheduled recovery', async () => {
+    const store = new InMemoryMessageLifecycleStore();
+    const mgr = new MessageLifecycleManager(store);
+    const bus = new AgentCommunicationBus(new InMemoryAgentMessageRepository(), mgr);
+
+    const markSpy = vi.spyOn(mgr, 'markDispatched').mockRejectedValueOnce(new Error('TRANSIENT_DISPATCH_ERR'));
+    await expect(
+      bus.dispatch({
+        messageId: 'msg-reconcile-1',
+        taskId: 'task-r1',
+        workflowId: 'wf-r1',
+        senderAgent: 'commander',
+        receiverAgent: 'developer',
+        messageType: 'task.assigned',
+        payload: { step: 1 },
+        idempotencyKey: 'idem-reconcile-1',
+      })
+    ).rejects.toThrow('TRANSIENT_DISPATCH_ERR');
+    markSpy.mockRestore();
+
+    // Retry reconciles lifecycle to dispatched
+    const retry = await bus.dispatch({
+      messageId: 'msg-reconcile-1',
+      taskId: 'task-r1',
+      workflowId: 'wf-r1',
+      senderAgent: 'commander',
+      receiverAgent: 'developer',
+      messageType: 'task.assigned',
+      payload: { step: 1 },
+      idempotencyKey: 'idem-reconcile-1',
+    });
+    expect(retry.saved).toBe(false);
+    expect((await mgr.get('msg-reconcile-1'))?.state).toBe('dispatched');
+
+    // Scheduled recovery fails closed in production without DB
+    const { runScheduledLifecycleRecovery } = await import('../src/worker/index');
+    await expect(runScheduledLifecycleRecovery({ AEGIS_ENV: 'production' })).rejects.toThrow(/BLOCKED_CONFIGURATION/);
+  });
 });

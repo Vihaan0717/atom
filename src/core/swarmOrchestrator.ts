@@ -114,6 +114,8 @@ export class SwarmOrchestrator {
     for (const step of plan.steps) {
       if (step.agentId === 'auditor') continue;
 
+      const stepIdempotencyKey = `${workflowId}:commander:${step.agentId}:step-${step.step}`;
+      let delegatedMessageId: string | undefined;
       if (this.protocolRouter) {
         const commanderCtx = this.contextAuthority.issueContext('commander');
         const delegation = await this.protocolRouter.sendDelegationFromContext(
@@ -124,22 +126,24 @@ export class SwarmOrchestrator {
             receiverAgent: step.agentId,
             messageType: 'task.assigned',
             payload: { objective: prompt, expected_output: step.action },
-            idempotencyKey: `${workflowId}:commander:${step.agentId}:step-${step.step}`,
+            idempotencyKey: stepIdempotencyKey,
           }
         );
         if (!delegation.accepted) {
           throw new Error(`Protocol delegation rejected for '${step.agentId}': ${delegation.reason ?? 'unknown error'}`);
         }
+        delegatedMessageId = delegation.envelope?.messageId;
       } else {
-        await this.bus.dispatch({
+        const busRes = await this.bus.dispatch({
           taskId,
           workflowId,
           senderAgent: 'commander',
           receiverAgent: step.agentId,
           messageType: 'task.assigned',
           payload: { objective: prompt, expected_output: step.action },
-          idempotencyKey: `${workflowId}:commander:${step.agentId}:step-${step.step}`,
+          idempotencyKey: stepIdempotencyKey,
         });
+        delegatedMessageId = busRes.message.id;
       }
 
       const basePrompt = `${step.action}: ${prompt}`;
@@ -183,13 +187,32 @@ export class SwarmOrchestrator {
 
       let aiRes;
       try {
-        aiRes = await this.ai.generate({
-          agentId: step.agentId,
-          prompt: executionPrompt,
-          idempotencyKey: `${workflowId}:${step.agentId}:step-${step.step}`,
-        });
+        const runGeneration = () =>
+          this.ai.generate({
+            agentId: step.agentId,
+            prompt: executionPrompt,
+            idempotencyKey: stepIdempotencyKey,
+          });
+
+        if (this.lifecycle) {
+          const guarded = await this.lifecycle.executeIdempotently(
+            stepIdempotencyKey,
+            step.agentId,
+            runGeneration
+          );
+          if (!guarded.executed || !guarded.result) {
+            await this.agentRuns.complete(run.id, 'Skipped duplicate specialist execution.');
+            continue;
+          }
+          aiRes = guarded.result;
+        } else {
+          aiRes = await runGeneration();
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Agent generation failed.';
+        if (this.lifecycle && delegatedMessageId) {
+          await this.lifecycle.recordFailure(delegatedMessageId, msg).catch(() => undefined);
+        }
         await this.agentRuns.fail(run.id, msg);
         await this.workflows.update(workflowId, {
           status: 'failed',
@@ -213,6 +236,9 @@ export class SwarmOrchestrator {
       }
 
       await this.agentRuns.complete(run.id, aiRes.content);
+      if (this.lifecycle && delegatedMessageId) {
+        await this.lifecycle.markAcknowledged(delegatedMessageId).catch(() => undefined);
+      }
       specialistOutputs.push(`[${step.agentId} | ${taskId} | ${run.id}] ${aiRes.content}`);
       evidenceRefs.push(`${taskId}:${run.id}`);
 

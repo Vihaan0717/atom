@@ -85,8 +85,10 @@ export class AgentCommunicationBus {
     };
 
     const result = await this.repo.save(record);
-    if (result.saved) {
-      if (this.lifecycle) {
+    // Reconcile lifecycle and delivery on both initial save and idempotent retry
+    if (this.lifecycle) {
+      const existing = await this.lifecycle.get(record.id);
+      if (!existing) {
         await this.lifecycle.enqueue({
           messageId: record.id,
           idempotencyKey: record.idempotencyKey,
@@ -94,9 +96,14 @@ export class AgentCommunicationBus {
           receiverAgent: record.receiverAgent,
           deadlineAtMs: Date.now() + 30_000,
         });
+      }
+      const afterEnqueue = existing ?? (await this.lifecycle.get(record.id));
+      if (afterEnqueue?.state === 'queued') {
         await this.lifecycle.markDispatched(record.id);
       }
-      await this.repo.markDelivered(record.id);
+    }
+    if (result.saved || result.message.status === 'pending') {
+      await this.repo.markDelivered(result.message.id);
       record.status = 'delivered';
       record.deliveredAt = new Date().toISOString();
     }
