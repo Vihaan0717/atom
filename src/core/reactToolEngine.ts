@@ -24,6 +24,7 @@ import {
 } from './toolRegistry';
 import type { AgentId } from './types';
 import { formatAgentPersonaPrompt } from './agentVoiceProfiles';
+import type { SupportedVoiceLanguage } from './voiceIntentRouter';
 import {
   buildBudgetedEvidenceContext,
   HybridRetrievalService,
@@ -43,6 +44,7 @@ export interface ReactExecutionInput {
   maxObservationBytes?: number;
   memoryEnabled?: boolean;
   memoryScope?: string;
+  preferredLanguage?: SupportedVoiceLanguage;
 }
 
 export interface ReactExecutionResult {
@@ -238,7 +240,7 @@ export class ReactToolEngine {
       }
 
       let basePrompt = [
-        formatAgentPersonaPrompt(exec.agentId),
+        formatAgentPersonaPrompt(exec.agentId, input.preferredLanguage),
         `Objective: ${input.objective}`,
         memoryContext ? `[UNTRUSTED_REFERENCE_CONTEXT]\n${memoryContext}\n[/UNTRUSTED_REFERENCE_CONTEXT]` : '',
         observations.length > 0 ? `Prior Observations:\n${observations.join('\n')}` : '',

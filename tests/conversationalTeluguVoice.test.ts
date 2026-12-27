@@ -94,4 +94,91 @@ describe('AEGIS JARVIS — Modern Conversational Telugu Voice Standard', () => {
     expect(body.language_code).toBe('te-IN');
     expect(body.text).toContain('reminder set చేశాను');
   });
+
+  it('does not false-positive ordinary English sentences as te-IN', () => {
+    const router = new VoiceIntentRouter();
+    const englishSamples = [
+      'Tell me the weather today',
+      'Schedule a meeting at 5 PM',
+      'Check my laptop battery status',
+      'Find a good restaurant near me',
+      'Call mom when I get home',
+    ];
+    for (const utterance of englishSamples) {
+      expect(router.route({ utterance }).detectedLanguage).toBe('en-IN');
+    }
+  });
+
+  it('delivers Telugu persona instructions through ReactToolEngine to the model and synthesizes playable WAV', async () => {
+    const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+
+    const capturedPrompts: string[] = [];
+    const mockAi = {
+      generate: vi.fn().mockImplementation(async (req: { prompt: string }) => {
+        capturedPrompts.push(req.prompt);
+        return {
+          content: 'సరే, మీ 5 PM meeting reminder set చేశాను.',
+          providerId: 'mock_qwen',
+          model: 'qwen3:1.7b',
+          usage: { inputTokens: 20, outputTokens: 12 },
+          toolCalls: [],
+        };
+      }),
+    };
+
+    const execRecord = {
+      id: 'exec-te-1',
+      taskId: 'telugu-task-1',
+      agentId: 'jarvis',
+      status: 'running',
+      turnCount: 0,
+      toolCallCount: 0,
+      tokensUsed: 0,
+    };
+    const mockToolRepo = {
+      createExecution: vi.fn().mockResolvedValue(execRecord),
+      getExecution: vi.fn().mockResolvedValue(execRecord),
+      updateExecution: vi.fn().mockResolvedValue({ ...execRecord, status: 'completed' }),
+      listToolCalls: vi.fn().mockResolvedValue([]),
+    };
+    const mockRegistry = { listForAgent: vi.fn().mockReturnValue([]) };
+    const mockGateway = { checkPermission: vi.fn().mockReturnValue({ allowed: true }) };
+
+    const engine = new ReactToolEngine(
+      mockAi as never,
+      mockRegistry as never,
+      mockGateway as never,
+      mockToolRepo as never
+    );
+
+    const execRes = await engine.execute({
+      taskId: 'telugu-task-1',
+      agentId: 'jarvis',
+      objective: 'Meeting 5 ki schedule cheyyi',
+      preferredLanguage: 'te-IN',
+      maxTurns: 1,
+      memoryEnabled: false,
+    });
+
+    expect(capturedPrompts.length).toBe(1);
+    expect(capturedPrompts[0]).toContain('Telugu Style:');
+    expect(capturedPrompts[0]).toContain('everyday spoken Telugu');
+    expect(execRes.finalOutput).toContain('reminder set చేశాను');
+
+    const wavB64 = createValidWavBase64([10, 20, 30, 40]);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ audios: [wavB64] }),
+      })
+    );
+
+    const adapter = new SarvamProductionAdapter({ apiKey: 'test-key-000', liveEnabled: true });
+    const session = new VoiceSessionManager(new MockSpeechProvider(), adapter);
+    const spoken = await session.speakResponse(execRes.finalOutput!, 'te-IN', 'jarvis');
+    expect(spoken.cancelled).toBe(false);
+    expect(spoken.audioBytes).toBe(48);
+  });
 });
