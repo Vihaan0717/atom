@@ -586,8 +586,14 @@ describe('Agent Voice Profiles & Personas', () => {
 
   it('cancels an in-flight upstream Sarvam fetch when the live Worker request aborts', async () => {
     let upstreamSignal: AbortSignal | undefined;
+    let notifyFetchStarted!: () => void;
+    const fetchStarted = new Promise<void>((r) => {
+      notifyFetchStarted = r;
+    });
+
     const upstreamFetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
       upstreamSignal = init?.signal ?? undefined;
+      notifyFetchStarted();
       return new Promise((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => {
           const err = new Error('Aborted');
@@ -614,11 +620,36 @@ describe('Agent Voice Profiles & Personas', () => {
       }
     );
 
-    await new Promise((r) => setTimeout(r, 10));
+    await fetchStarted;
     liveController.abort();
     const res = await resPromise;
     expect(res.status).toBe(499);
     expect(upstreamSignal?.aborted).toBe(true);
+  });
+
+  it('returns cancelled: true when abort happens during response arrayBuffer() read', async () => {
+    const ac = new AbortController();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        arrayBuffer: () => {
+          ac.abort();
+          const err = new Error('Body read aborted');
+          err.name = 'AbortError';
+          return Promise.reject(err);
+        },
+      })
+    );
+
+    const backend = new BackendTtsProvider('/api/voice/tts');
+    const session = new VoiceSessionManager(new MockSpeechProvider(), backend);
+    const result = await session.speakResponse('Hello', 'en-IN', 'jarvis', ac.signal);
+
+    expect(result.cancelled).toBe(true);
+    expect(result.audioBytes).toBe(0);
+    expect(session.isSpeaking()).toBe(false);
   });
 
   it('rejects trailing malformed WAV bytes, data-before-fmt, and merges odd-sized PCM with padding', () => {

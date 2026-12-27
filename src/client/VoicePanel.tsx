@@ -42,9 +42,8 @@ export class BackendTtsProvider implements TextToSpeechProvider {
     if (signal?.aborted) {
       return { audioBytes: 0, durationMs: 0, cancelled: true };
     }
-    let res: Response;
     try {
-      res = await fetch(this.endpoint, {
+      const res = await fetch(this.endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -54,23 +53,26 @@ export class BackendTtsProvider implements TextToSpeechProvider {
         }),
         signal,
       });
+      if (!res.ok) {
+        throw new Error(`TTS backend error: HTTP ${res.status}`);
+      }
+      const audioData = new Uint8Array(await res.arrayBuffer());
+      if (signal?.aborted) {
+        return { audioBytes: 0, durationMs: 0, cancelled: true };
+      }
+      return {
+        audioBytes: audioData.byteLength,
+        durationMs: Math.max(200, text.length * 40),
+        cancelled: false,
+        speakerHint: voiceProfile?.speakersByLanguage[language],
+        audioData,
+      };
     } catch (err) {
       if (signal?.aborted || (err as Error).name === 'AbortError') {
         return { audioBytes: 0, durationMs: 0, cancelled: true };
       }
       throw err;
     }
-    if (!res.ok) {
-      throw new Error(`TTS backend error: HTTP ${res.status}`);
-    }
-    const audioData = new Uint8Array(await res.arrayBuffer());
-    return {
-      audioBytes: audioData.byteLength,
-      durationMs: Math.max(200, text.length * 40),
-      cancelled: false,
-      speakerHint: voiceProfile?.speakersByLanguage[language],
-      audioData,
-    };
   }
 }
 
