@@ -190,18 +190,19 @@ export class SwarmOrchestrator {
 
       let aiRes;
       try {
-        const runGeneration = () =>
+        const runGeneration = (signal?: AbortSignal) =>
           this.ai.generate({
             agentId: step.agentId,
             prompt: executionPrompt,
             idempotencyKey: stepIdempotencyKey,
+            signal,
           });
 
         if (this.lifecycle) {
           const guarded = await this.lifecycle.executeIdempotently(
             stepIdempotencyKey,
             step.agentId,
-            runGeneration
+            (signal) => runGeneration(signal)
           );
           if (!guarded.executed || !guarded.result) {
             await this.agentRuns.complete(run.id, 'Skipped duplicate specialist execution.');

@@ -1853,19 +1853,24 @@ export async function runScheduledLifecycleRecovery(
   if (env.AEGIS_ENV === 'production' && !env.DB) {
     throw new Error('BLOCKED_CONFIGURATION: D1 database (DB) is required for scheduled lifecycle recovery in production.');
   }
-  const repos = getRepositories(env);
   const store = env.DB ? new D1MessageLifecycleStore(env.DB) : memLifecycleStore;
   const manager = new MessageLifecycleManager(store);
+
   return manager.runRecoveryBatch(nowMs, `cron-${nowMs}`, limit, async (rec) => {
+    const existingClaim = await store.getExecutionClaim(rec.idempotencyKey, rec.receiverAgent);
+    if (existingClaim?.status === 'completed') {
+      await manager.markAcknowledged(rec.messageId, Date.now());
+      return;
+    }
+
     const guarded = await manager.executeIdempotently(
       rec.idempotencyKey,
       rec.receiverAgent,
       async (signal) => {
-        if (onExecuteRecovered) {
-          await onExecuteRecovered(rec, signal);
-        } else {
-          await repos.messages.markDelivered(rec.messageId);
+        if (!onExecuteRecovered) {
+          throw new Error('RECOVERY_DISPATCHER_UNAVAILABLE: No receiver execution dispatcher configured.');
         }
+        await onExecuteRecovered(rec, signal);
       },
       { leaseOwner: `cron-${nowMs}`, nowMs }
     );

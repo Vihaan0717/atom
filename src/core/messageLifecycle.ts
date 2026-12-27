@@ -62,6 +62,7 @@ export interface MessageLifecycleStore {
   ): Promise<boolean>;
   completeExecution(idempotencyKey: string, agentId: AgentId, leaseOwner: string, nowMs: number): Promise<boolean>;
   failExecution(idempotencyKey: string, agentId: AgentId, leaseOwner: string, nowMs: number): Promise<void>;
+  getExecutionClaim(idempotencyKey: string, agentId: AgentId): Promise<ExecutionClaimRecord | null>;
 }
 
 export class InMemoryMessageLifecycleStore implements MessageLifecycleStore {
@@ -184,6 +185,10 @@ export class InMemoryMessageLifecycleStore implements MessageLifecycleStore {
         updatedAt: new Date(nowMs).toISOString(),
       });
     }
+  }
+
+  async getExecutionClaim(idempotencyKey: string, agentId: AgentId): Promise<ExecutionClaimRecord | null> {
+    return this.claims.get(`${agentId}:${idempotencyKey}`) ?? null;
   }
 }
 
@@ -371,6 +376,24 @@ export class D1MessageLifecycleStore implements MessageLifecycleStore {
       )
       .bind(new Date(nowMs).toISOString(), `${agentId}:${idempotencyKey}`, leaseOwner)
       .run();
+  }
+
+  async getExecutionClaim(idempotencyKey: string, agentId: AgentId): Promise<ExecutionClaimRecord | null> {
+    const res = await this.db
+      .prepare(`SELECT * FROM execution_claims WHERE claim_key = ? LIMIT 1`)
+      .bind(`${agentId}:${idempotencyKey}`)
+      .all<Record<string, unknown>>();
+    const row = res.results?.[0];
+    if (!row) return null;
+    return {
+      claimKey: String(row.claim_key),
+      idempotencyKey: String(row.idempotency_key),
+      agentId: String(row.agent_id) as AgentId,
+      status: String(row.status) as ExecutionClaimStatus,
+      leaseOwner: String(row.lease_owner),
+      leaseExpiresAtMs: Number(row.lease_expires_at_ms),
+      updatedAt: String(row.updated_at),
+    };
   }
 
   private mapRow(row: Record<string, unknown>): LifecycleMessageRecord {

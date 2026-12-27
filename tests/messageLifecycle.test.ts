@@ -427,4 +427,65 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
 
     expect(reasons.length).toBe(1);
   });
+
+  it('reconciles completed execution claims to acknowledged without repeating work on scheduled recovery', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const { DatabaseSync } = await import('node:sqlite');
+    const { runScheduledLifecycleRecovery } = await import('../src/worker/index');
+
+    const db = new DatabaseSync(':memory:');
+    db.exec(readFileSync(resolve(process.cwd(), 'migrations/0016_message_lifecycle.sql'), 'utf8'));
+
+    const sqliteD1 = {
+      prepare(sql: string) {
+        return {
+          bind(...args: unknown[]) {
+            return {
+              async run() {
+                const info = db.prepare(sql).run(...(args as never[]));
+                return { meta: { changes: Number(info.changes ?? 0) } };
+              },
+              async all() {
+                return { results: db.prepare(sql).all(...(args as never[])) };
+              },
+            };
+          },
+          async all() {
+            return { results: db.prepare(sql).all() };
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    const store = new D1MessageLifecycleStore(sqliteD1);
+    const mgr = new MessageLifecycleManager(store);
+    const t0 = 9_000_000;
+
+    // Simulate execution completing and claiming 'completed', then crashing before markAcknowledged
+    await mgr.enqueue({
+      messageId: 'msg-crash-ack',
+      idempotencyKey: 'idem-crash-ack',
+      senderAgent: 'commander',
+      receiverAgent: 'developer',
+      deadlineAtMs: t0 + 60_000,
+      nowMs: t0,
+    });
+    await mgr.markDispatched('msg-crash-ack', t0 + 10);
+    await store.claimExecution('idem-crash-ack', 'developer', 'crashed-worker', t0 + 20, 10_000);
+    await store.completeExecution('idem-crash-ack', 'developer', 'crashed-worker', t0 + 30);
+
+    const onExecuteRecovered = vi.fn();
+    const recRes = await runScheduledLifecycleRecovery(
+      { AEGIS_ENV: 'development', DB: sqliteD1 },
+      t0 + 100,
+      20,
+      onExecuteRecovered
+    );
+
+    expect(recRes.redispatched).toBe(1);
+    expect(onExecuteRecovered).not.toHaveBeenCalled();
+    expect((await store.get('msg-crash-ack'))?.state).toBe('acknowledged');
+    db.close();
+  });
 });
