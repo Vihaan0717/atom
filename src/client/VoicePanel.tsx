@@ -71,18 +71,21 @@ export async function playAudioBytes(
   const blobUrl = URL.createObjectURL(new Blob([new Uint8Array(audioData)], { type: 'audio/wav' }));
   const audio = new Audio(blobUrl);
   let cleaned = false;
+  let handle: { stop: () => void };
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
+    controller?.unregisterPlayback(handle);
     URL.revokeObjectURL(blobUrl);
   };
-  controller?.registerPlayback({
+  handle = {
     stop: () => {
       audio.pause();
       audio.currentTime = 0;
       cleanup();
     },
-  });
+  };
+  controller?.registerPlayback(handle);
   audio.onended = cleanup;
   audio.onerror = cleanup;
   try {
@@ -123,31 +126,56 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [fallbackText, setFallbackText] = useState('');
 
+  const synthesisGenerationRef = useRef(0);
+  const synthesisAbortRef = useRef<AbortController | null>(null);
+
+  const invalidatePendingSynthesis = () => {
+    synthesisGenerationRef.current += 1;
+    synthesisAbortRef.current?.abort();
+    synthesisAbortRef.current = null;
+  };
+
   useEffect(() => {
     return () => {
+      invalidatePendingSynthesis();
       controllerRef.current?.cancelCapture();
       controllerRef.current?.stopPlayback();
     };
   }, []);
 
   const processUtterance = async (text: string) => {
+    const generation = ++synthesisGenerationRef.current;
+    synthesisAbortRef.current?.abort();
+    const abortController = new AbortController();
+    synthesisAbortRef.current = abortController;
+
     setProcessing(true);
     setTranscript(text);
     try {
       const turn = await sessionRef.current!.handleUserTurn(text);
+      if (generation !== synthesisGenerationRef.current || abortController.signal.aborted) {
+        return;
+      }
       const reply = `Routed intent: ${turn.route.intent} (${turn.activeLanguage})`;
       setResponseText(reply);
       const ttsResult = await sessionRef.current!.speakResponse(reply, turn.activeLanguage, agentId);
+      if (generation !== synthesisGenerationRef.current || abortController.signal.aborted) {
+        return;
+      }
       if (ttsResult.audioData && ttsResult.audioData.byteLength > 0) {
         await playAudioBytes(ttsResult.audioData, controllerRef.current ?? undefined).catch(() => undefined);
       }
       onTranscriptSubmit?.(text);
     } finally {
+      if (synthesisAbortRef.current === abortController) {
+        synthesisAbortRef.current = null;
+      }
       setProcessing(false);
     }
   };
 
   const handleStart = async () => {
+    invalidatePendingSynthesis();
     setErrorMessage(null);
     const res = await controllerRef.current!.startCapture();
     setMicState(controllerRef.current!.getState());
@@ -162,6 +190,7 @@ export const VoicePanel: React.FC<VoicePanelProps> = ({
   };
 
   const handleCancel = () => {
+    invalidatePendingSynthesis();
     controllerRef.current!.cancelCapture();
     controllerRef.current!.stopPlayback();
     setMicState(controllerRef.current!.getState());

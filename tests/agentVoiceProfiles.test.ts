@@ -106,7 +106,22 @@ describe('Agent Voice Profiles & Personas', () => {
   });
 
   it('sends exact REST fields, decodes base64 audio, and handles fallback payload', async () => {
-    const sampleBytes = new Uint8Array([82, 73, 70, 70]); // "RIFF"
+    const sampleBytes = new Uint8Array(48);
+    const sampleView = new DataView(sampleBytes.buffer);
+    sampleBytes.set([0x52, 0x49, 0x46, 0x46], 0);
+    sampleView.setUint32(4, 40, true);
+    sampleBytes.set([0x57, 0x41, 0x56, 0x45], 8);
+    sampleBytes.set([0x66, 0x6d, 0x74, 0x20], 12);
+    sampleView.setUint32(16, 16, true);
+    sampleView.setUint16(20, 1, true);
+    sampleView.setUint16(22, 1, true);
+    sampleView.setUint32(24, 16000, true);
+    sampleView.setUint32(28, 32000, true);
+    sampleView.setUint16(32, 2, true);
+    sampleView.setUint16(34, 16, true);
+    sampleBytes.set([0x64, 0x61, 0x74, 0x61], 36);
+    sampleView.setUint32(40, 4, true);
+    sampleBytes.set([1, 2, 3, 4], 44);
     const sampleB64 = Buffer.from(sampleBytes).toString('base64');
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
@@ -123,7 +138,7 @@ describe('Agent Voice Profiles & Personas', () => {
 
     const res = await session.speakResponse('నమస్కారం', 'te-IN', 'auditor');
     expect(res.speakerHint).toBe('simran_en_customer');
-    expect(res.audioBytes).toBe(4);
+    expect(res.audioBytes).toBe(48);
     expect(res.audioData).toEqual(sampleBytes);
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
@@ -179,15 +194,35 @@ describe('Agent Voice Profiles & Personas', () => {
     expect(session.isSpeaking()).toBe(false);
   });
 
-  it('chunks responses over 2,500 characters and concatenates decoded audio', async () => {
+  it('chunks responses over 2,500 characters and merges valid WAV responses', async () => {
+    const makeWav = (pcm: number[]) => {
+      const buf = new Uint8Array(44 + pcm.length);
+      const view = new DataView(buf.buffer);
+      buf.set([0x52, 0x49, 0x46, 0x46], 0);
+      view.setUint32(4, 36 + pcm.length, true);
+      buf.set([0x57, 0x41, 0x56, 0x45], 8);
+      buf.set([0x66, 0x6d, 0x74, 0x20], 12);
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, 16000, true);
+      view.setUint32(28, 32000, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      buf.set([0x64, 0x61, 0x74, 0x61], 36);
+      view.setUint32(40, pcm.length, true);
+      buf.set(pcm, 44);
+      return buf;
+    };
+
     const longText = `${'A'.repeat(1800)}. ${'B'.repeat(1800)}.`;
     const chunks = chunkTextForTts(longText, 2500);
     expect(chunks.length).toBe(2);
     expect(chunks[0].length).toBeLessThanOrEqual(2500);
     expect(chunks[1].length).toBeLessThanOrEqual(2500);
 
-    const part1 = Buffer.from([1, 2]).toString('base64');
-    const part2 = Buffer.from([3, 4]).toString('base64');
+    const part1 = Buffer.from(makeWav([1, 2])).toString('base64');
+    const part2 = Buffer.from(makeWav([3, 4])).toString('base64');
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ audios: [part1] }) })
@@ -197,8 +232,8 @@ describe('Agent Voice Profiles & Personas', () => {
     const adapter = new SarvamProductionAdapter({ apiKey: 'test-key-000', liveEnabled: true });
     const res = await adapter.synthesizeWithProfile(longText, 'en-IN', getAgentVoiceProfile('jarvis'));
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(res.audioBytes).toBe(4);
-    expect(res.audioData).toEqual(new Uint8Array([1, 2, 3, 4]));
+    expect(res.audioBytes).toBe(44 + 4);
+    expect(Array.from(res.audioData!.subarray(44))).toEqual([1, 2, 3, 4]);
   });
 
   it('plays WAV audio bytes and revokes object URLs on both success and failure', async () => {
@@ -291,10 +326,59 @@ describe('Agent Voice Profiles & Personas', () => {
 
     const controller = new BrowserMicController();
     await playAudioBytes(new Uint8Array([82, 73, 70, 70]), controller);
+    expect(controller.hasActivePlayback()).toBe(true);
     controller.stopPlayback();
 
     expect(pause).toHaveBeenCalledTimes(1);
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:barge-in-url');
+    expect(controller.hasActivePlayback()).toBe(false);
+  });
+
+  it('rejects malformed, truncated, and format-mismatched WAV chunks', () => {
+    const makeWav = (pcm: number[], sampleRate = 16000) => {
+      const buf = new Uint8Array(44 + pcm.length);
+      const view = new DataView(buf.buffer);
+      buf.set([0x52, 0x49, 0x46, 0x46], 0);
+      view.setUint32(4, 36 + pcm.length, true);
+      buf.set([0x57, 0x41, 0x56, 0x45], 8);
+      buf.set([0x66, 0x6d, 0x74, 0x20], 12);
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      buf.set([0x64, 0x61, 0x74, 0x61], 36);
+      view.setUint32(40, pcm.length, true);
+      buf.set(pcm, 44);
+      return buf;
+    };
+
+    expect(() => mergeWavChunks([new Uint8Array([1, 2, 3, 4])])).toThrow(/RIFF\/WAVE/);
+
+    const truncated = makeWav([1, 2, 3, 4]).slice(0, 45);
+    expect(() => mergeWavChunks([truncated])).toThrow(/truncated/);
+
+    expect(() => mergeWavChunks([makeWav([1, 2], 16000), makeWav([3, 4], 24000)])).toThrow(/format mismatch/);
+  });
+
+  it('unregisters playback handle from BrowserMicController on natural completion', async () => {
+    vi.stubGlobal('URL', { createObjectURL: vi.fn().mockReturnValue('blob:done-url'), revokeObjectURL: vi.fn() });
+    vi.stubGlobal(
+      'Audio',
+      class {
+        onended?: () => void;
+        onerror?: () => void;
+        async play() {
+          this.onended?.();
+        }
+      }
+    );
+
+    const controller = new BrowserMicController();
+    await playAudioBytes(new Uint8Array([82, 73, 70, 70]), controller);
+    expect(controller.hasActivePlayback()).toBe(false);
   });
 
   it('enforces auth, config, cost guard, and mocked synthesis on POST /api/voice/tts', async () => {
@@ -338,7 +422,23 @@ describe('Agent Voice Profiles & Personas', () => {
     );
     expect(badAgentRes.status).toBe(400);
 
-    const wavB64 = Buffer.from([82, 73, 70, 70]).toString('base64');
+    const validWav = new Uint8Array(48);
+    const wavView = new DataView(validWav.buffer);
+    validWav.set([0x52, 0x49, 0x46, 0x46], 0);
+    wavView.setUint32(4, 40, true);
+    validWav.set([0x57, 0x41, 0x56, 0x45], 8);
+    validWav.set([0x66, 0x6d, 0x74, 0x20], 12);
+    wavView.setUint32(16, 16, true);
+    wavView.setUint16(20, 1, true);
+    wavView.setUint16(22, 1, true);
+    wavView.setUint32(24, 16000, true);
+    wavView.setUint32(28, 32000, true);
+    wavView.setUint16(32, 2, true);
+    wavView.setUint16(34, 16, true);
+    validWav.set([0x64, 0x61, 0x74, 0x61], 36);
+    wavView.setUint32(40, 4, true);
+    validWav.set([1, 2, 3, 4], 44);
+    const wavB64 = Buffer.from(validWav).toString('base64');
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValue({
@@ -365,7 +465,7 @@ describe('Agent Voice Profiles & Personas', () => {
     expect(okRes.status).toBe(200);
     expect(okRes.headers.get('Content-Type')).toBe('audio/wav');
     expect(okRes.headers.get('X-AEGIS-Speaker')).toBe('simran_en_customer');
-    expect(new Uint8Array(await okRes.arrayBuffer())).toEqual(new Uint8Array([82, 73, 70, 70]));
+    expect(new Uint8Array(await okRes.arrayBuffer())).toEqual(validWav);
   });
 });
 

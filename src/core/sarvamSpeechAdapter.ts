@@ -220,47 +220,96 @@ export function chunkTextForTts(text: string, maxChars = 2500): string[] {
 }
 
 export function mergeWavChunks(parts: Uint8Array[]): Uint8Array {
-  if (parts.length === 0) return new Uint8Array(0);
-  if (parts.length === 1) return parts[0];
-
-  const first = parts[0];
-  if (!isRiffWave(first)) {
-    const total = parts.reduce((sum, p) => sum + p.byteLength, 0);
-    return concatUint8Arrays(parts, total);
+  if (parts.length === 0) {
+    throw new SarvamProviderError('INVALID_AUDIO_FORMAT', 'No WAV chunks provided.');
   }
 
-  const firstData = extractWavDataChunk(first);
-  if (!firstData) {
-    const total = parts.reduce((sum, p) => sum + p.byteLength, 0);
-    return concatUint8Arrays(parts, total);
+  const parsed = parts.map((part, index) => parseWavChunk(part, index));
+  if (parsed.length === 1) return parts[0];
+
+  const first = parsed[0];
+  let totalDataBytes = first.pcmData.byteLength;
+
+  for (let i = 1; i < parsed.length; i++) {
+    const next = parsed[i];
+    if (
+      next.fmt.audioFormat !== first.fmt.audioFormat ||
+      next.fmt.numChannels !== first.fmt.numChannels ||
+      next.fmt.sampleRate !== first.fmt.sampleRate ||
+      next.fmt.bitsPerSample !== first.fmt.bitsPerSample
+    ) {
+      throw new SarvamProviderError(
+        'INVALID_AUDIO_FORMAT',
+        `WAV chunk ${i} format mismatch (expected ${first.fmt.sampleRate}Hz/${first.fmt.numChannels}ch/${first.fmt.bitsPerSample}bit).`
+      );
+    }
+    totalDataBytes += next.pcmData.byteLength;
   }
 
-  const headerTemplate = first.slice(0, firstData.dataOffset);
-  const dataSlices: Uint8Array[] = [firstData.pcmData];
-  let totalDataBytes = firstData.pcmData.byteLength;
-
-  for (let i = 1; i < parts.length; i++) {
-    const next = parts[i];
-    const nextData = isRiffWave(next) ? extractWavDataChunk(next) : null;
-    const pcm = nextData ? nextData.pcmData : next;
-    dataSlices.push(pcm);
-    totalDataBytes += pcm.byteLength;
-  }
-
+  const headerTemplate = parts[0].slice(0, first.dataOffset);
   const merged = new Uint8Array(headerTemplate.byteLength + totalDataBytes);
   merged.set(headerTemplate, 0);
   let offset = headerTemplate.byteLength;
-  for (const slice of dataSlices) {
-    merged.set(slice, offset);
-    offset += slice.byteLength;
+  for (const chunk of parsed) {
+    merged.set(chunk.pcmData, offset);
+    offset += chunk.pcmData.byteLength;
   }
 
   const view = new DataView(merged.buffer, merged.byteOffset, merged.byteLength);
-  // RIFF ChunkSize = total file size - 8 bytes
   view.setUint32(4, merged.byteLength - 8, true);
-  // data Subchunk2Size at dataOffset - 4
-  view.setUint32(firstData.dataOffset - 4, totalDataBytes, true);
+  view.setUint32(first.dataOffset - 4, totalDataBytes, true);
   return merged;
+}
+
+interface ParsedWav {
+  fmt: {
+    audioFormat: number;
+    numChannels: number;
+    sampleRate: number;
+    bitsPerSample: number;
+  };
+  dataOffset: number;
+  pcmData: Uint8Array;
+}
+
+function parseWavChunk(buf: Uint8Array, index: number): ParsedWav {
+  if (!isRiffWave(buf)) {
+    throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} is missing RIFF/WAVE header.`);
+  }
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let offset = 12;
+  let fmt: ParsedWav['fmt'] | null = null;
+  let dataOffset = -1;
+  let pcmData: Uint8Array | null = null;
+
+  while (offset + 8 <= buf.byteLength) {
+    const id = String.fromCharCode(buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]);
+    const size = view.getUint32(offset + 4, true);
+    const dataStart = offset + 8;
+    if (dataStart + size > buf.byteLength) {
+      throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} has truncated '${id}' subchunk.`);
+    }
+    if (id === 'fmt ') {
+      if (size < 16) {
+        throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} has invalid fmt subchunk.`);
+      }
+      fmt = {
+        audioFormat: view.getUint16(dataStart, true),
+        numChannels: view.getUint16(dataStart + 2, true),
+        sampleRate: view.getUint32(dataStart + 4, true),
+        bitsPerSample: view.getUint16(dataStart + 14, true),
+      };
+    } else if (id === 'data') {
+      dataOffset = dataStart;
+      pcmData = buf.subarray(dataStart, dataStart + size);
+    }
+    offset = dataStart + size + (size % 2);
+  }
+
+  if (!fmt || dataOffset < 0 || !pcmData) {
+    throw new SarvamProviderError('INVALID_AUDIO_FORMAT', `WAV chunk ${index} is missing required fmt or data subchunk.`);
+  }
+  return { fmt, dataOffset, pcmData };
 }
 
 function isRiffWave(buf: Uint8Array): boolean {
@@ -269,34 +318,6 @@ function isRiffWave(buf: Uint8Array): boolean {
     buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 && // RIFF
     buf[8] === 0x57 && buf[9] === 0x41 && buf[10] === 0x56 && buf[11] === 0x45 // WAVE
   );
-}
-
-function extractWavDataChunk(buf: Uint8Array): { dataOffset: number; pcmData: Uint8Array } | null {
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  let offset = 12;
-  while (offset + 8 <= buf.byteLength) {
-    const id =
-      String.fromCharCode(buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]);
-    const size = view.getUint32(offset + 4, true);
-    const dataStart = offset + 8;
-    if (id === 'data') {
-      const dataEnd = Math.min(buf.byteLength, dataStart + size);
-      return { dataOffset: dataStart, pcmData: buf.subarray(dataStart, dataEnd) };
-    }
-    offset = dataStart + size + (size % 2);
-  }
-  return null;
-}
-
-function concatUint8Arrays(parts: Uint8Array[], totalBytes: number): Uint8Array {
-  if (parts.length === 1) return parts[0];
-  const merged = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const part of parts) {
-    merged.set(part, offset);
-    offset += part.byteLength;
-  }
-  return merged;
 }
 
 function decodeBase64Audio(b64: string): Uint8Array {

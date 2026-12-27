@@ -83,6 +83,16 @@ export class BrowserMicController {
     this.activePlayback = handle;
   }
 
+  public unregisterPlayback(handle: PlaybackHandle): void {
+    if (this.activePlayback === handle) {
+      this.activePlayback = null;
+    }
+  }
+
+  public hasActivePlayback(): boolean {
+    return this.activePlayback !== null;
+  }
+
   public stopPlayback(): boolean {
     if (this.activePlayback) {
       this.activePlayback.stop();
