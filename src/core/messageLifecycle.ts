@@ -593,7 +593,8 @@ export class MessageLifecycleManager {
         if (onRedispatch) {
           await onRedispatch(rec);
         }
-        if (rec.state === 'queued') {
+        const latest = await this.store.get(rec.messageId);
+        if (latest?.state === 'queued') {
           await this.markDispatched(rec.messageId, nowMs);
         }
         redispatched += 1;

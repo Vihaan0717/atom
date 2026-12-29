@@ -1891,11 +1891,25 @@ export async function runScheduledLifecycleRecovery(
             throw new Error(`RECOVERY_CONTEXT_MISSING: No objective found for message '${rec.messageId}'.`);
           }
           const prompt = expectedOutput ? `${expectedOutput}: ${objective}` : objective;
-          await aiAdapter!.generate({
+          const recoveryQuotaGuard = new QuotaGuard(50_000, env.DB ? new D1QuotaRepository(env.DB) : memQuotaRepo);
+          const provider = getProvider(env, recoveryQuotaGuard);
+          const recoverySkillRouter = new JarvisSkillRouter(
+            env.DB ? new D1SkillPersistenceRepository(env.DB) : memSkillRepo
+          );
+          const recoveryEngine = new ReactToolEngine(
+            provider,
+            cap03ToolRegistry,
+            new SecurityGateway(),
+            env.DB ? new D1ToolExecutionRepository(env.DB) : memToolExecRepo,
+            repos.tasks,
+            recoverySkillRouter
+          );
+          await recoveryEngine.execute({
+            taskId: originalMsg.taskId,
             agentId: rec.receiverAgent,
-            prompt,
-            idempotencyKey: rec.idempotencyKey,
-            signal,
+            objective: prompt,
+            memoryEnabled: true,
+            memoryScope: `agent:${rec.receiverAgent}`,
           });
         }
       },

@@ -539,8 +539,45 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
   });
 
   it('fails closed in scheduled recovery when original message context is missing', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const { DatabaseSync } = await import('node:sqlite');
     const { runScheduledLifecycleRecovery } = await import('../src/worker/index');
-    const store = new InMemoryMessageLifecycleStore();
+
+    const db = new DatabaseSync(':memory:');
+    db.exec(readFileSync(resolve(process.cwd(), 'migrations/0016_message_lifecycle.sql'), 'utf8'));
+    db.exec(`CREATE TABLE IF NOT EXISTS agent_messages (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL, workflow_id TEXT NOT NULL,
+      sender_agent TEXT NOT NULL, receiver_agent TEXT NOT NULL, message_type TEXT NOT NULL,
+      payload_json TEXT NOT NULL, status TEXT NOT NULL, correlation_id TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL, created_at TEXT NOT NULL, delivered_at TEXT
+    );`);
+
+    const sqliteD1 = {
+      prepare(sql: string) {
+        return {
+          bind(...args: unknown[]) {
+            return {
+              async run() {
+                const info = db.prepare(sql).run(...(args as never[]));
+                return { meta: { changes: Number(info.changes ?? 0) } };
+              },
+              async all() {
+                return { results: db.prepare(sql).all(...(args as never[])) };
+              },
+              async first() {
+                return db.prepare(sql).get(...(args as never[])) ?? null;
+              },
+            };
+          },
+          async all() {
+            return { results: db.prepare(sql).all() };
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    const store = new D1MessageLifecycleStore(sqliteD1);
     const mgr = new MessageLifecycleManager(store);
     const t0 = 10_000_000;
 
@@ -553,9 +590,33 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
       nowMs: t0,
     });
 
-    const res = await runScheduledLifecycleRecovery({ AEGIS_ENV: 'development' }, t0 + 100, 20);
+    const res = await runScheduledLifecycleRecovery({ AEGIS_ENV: 'development', DB: sqliteD1 }, t0 + 100, 20);
     expect(res.redispatched).toBe(0);
-    expect(res.failed).toBeGreaterThanOrEqual(0);
-    expect((await store.get('msg-missing-ctx'))?.state).not.toBe('acknowledged');
+    expect(res.failed).toBe(1);
+    expect((await store.get('msg-missing-ctx'))?.state).toBe('queued');
+    db.close();
+  });
+
+  it('does not undo acknowledgement when runRecoveryBatch acknowledges a queued message', async () => {
+    const store = new InMemoryMessageLifecycleStore();
+    const mgr = new MessageLifecycleManager(store);
+    const t0 = 11_000_000;
+
+    await mgr.enqueue({
+      messageId: 'msg-ack-in-batch',
+      idempotencyKey: 'idem-ack-in-batch',
+      senderAgent: 'commander',
+      receiverAgent: 'developer',
+      deadlineAtMs: t0 + 60_000,
+      nowMs: t0,
+    });
+
+    const res = await mgr.runRecoveryBatch(t0 + 100, 'worker-ack', 20, async (rec) => {
+      await mgr.markAcknowledged(rec.messageId, t0 + 110);
+    });
+
+    expect(res.redispatched).toBe(1);
+    expect(res.failed).toBe(0);
+    expect((await store.get('msg-ack-in-batch'))?.state).toBe('acknowledged');
   });
 });
