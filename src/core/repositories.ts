@@ -86,6 +86,7 @@ export interface AgentRunRepository {
 
 export interface AgentMessageRepository {
   save(msg: AgentMessageRecord): Promise<{ saved: boolean; message: AgentMessageRecord }>;
+  getById(id: string): Promise<AgentMessageRecord | null>;
   listByTask(taskId: string): Promise<AgentMessageRecord[]>;
   markDelivered(id: string): Promise<void>;
 }
@@ -326,6 +327,31 @@ export class D1AgentMessageRepository implements AgentMessageRepository {
     return { saved: true, message: msg };
   }
 
+  async getById(id: string): Promise<AgentMessageRecord | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT id, task_id, workflow_id, sender_agent, receiver_agent, message_type, payload_json, status, correlation_id, idempotency_key, created_at, delivered_at
+         FROM agent_messages WHERE id = ? LIMIT 1`
+      )
+      .bind(id)
+      .first<Record<string, unknown>>();
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      taskId: String(row.task_id),
+      workflowId: String(row.workflow_id),
+      senderAgent: String(row.sender_agent) as AgentId,
+      receiverAgent: String(row.receiver_agent) as AgentId,
+      messageType: String(row.message_type) as AgentMessageType,
+      payload: JSON.parse(String(row.payload_json)),
+      status: String(row.status) as AgentMessageRecord['status'],
+      correlationId: String(row.correlation_id),
+      idempotencyKey: String(row.idempotency_key),
+      createdAt: String(row.created_at),
+      deliveredAt: row.delivered_at ? String(row.delivered_at) : undefined,
+    };
+  }
+
   async listByTask(taskId: string): Promise<AgentMessageRecord[]> {
     const { results } = await this.db
       .prepare(`SELECT * FROM agent_messages WHERE task_id = ? ORDER BY created_at ASC`)
@@ -474,6 +500,10 @@ export class InMemoryAgentMessageRepository implements AgentMessageRepository {
     this.seenKeys.add(msg.idempotencyKey);
     this.items.push(msg);
     return { saved: true, message: msg };
+  }
+  async getById(id: string): Promise<AgentMessageRecord | null> {
+    const found = this.items.find((m) => m.id === id);
+    return found ? { ...found, payload: { ...found.payload } } : null;
   }
   async listByTask(taskId: string): Promise<AgentMessageRecord[]> {
     return this.items.filter((m) => m.taskId === taskId);

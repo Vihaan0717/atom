@@ -1853,6 +1853,7 @@ export async function runScheduledLifecycleRecovery(
   if (env.AEGIS_ENV === 'production' && !env.DB) {
     throw new Error('BLOCKED_CONFIGURATION: D1 database (DB) is required for scheduled lifecycle recovery in production.');
   }
+  const repos = getRepositories(env);
   const store = env.DB ? new D1MessageLifecycleStore(env.DB) : memLifecycleStore;
   const manager = new MessageLifecycleManager(store);
   const aiAdapter = onExecuteRecovered
@@ -1873,9 +1874,26 @@ export async function runScheduledLifecycleRecovery(
         if (onExecuteRecovered) {
           await onExecuteRecovered(rec, signal);
         } else {
+          const originalMsg = await repos.messages.getById(rec.messageId);
+          if (!originalMsg) {
+            throw new Error(`RECOVERY_CONTEXT_MISSING: Original message '${rec.messageId}' not found.`);
+          }
+          const originalTask = await repos.tasks.getById(originalMsg.taskId);
+          const objective =
+            typeof originalMsg.payload.objective === 'string'
+              ? originalMsg.payload.objective
+              : originalTask?.description ?? '';
+          const expectedOutput =
+            typeof originalMsg.payload.expected_output === 'string'
+              ? originalMsg.payload.expected_output
+              : '';
+          if (!objective) {
+            throw new Error(`RECOVERY_CONTEXT_MISSING: No objective found for message '${rec.messageId}'.`);
+          }
+          const prompt = expectedOutput ? `${expectedOutput}: ${objective}` : objective;
           await aiAdapter!.generate({
             agentId: rec.receiverAgent,
-            prompt: `Recover delegated task message ${rec.messageId} (${rec.idempotencyKey})`,
+            prompt,
             idempotencyKey: rec.idempotencyKey,
             signal,
           });

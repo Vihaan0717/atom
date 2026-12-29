@@ -528,8 +528,34 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
 
     await fetchCalled;
     ac.abort();
-    await expect(pending).rejects.toThrow();
+    await expect(pending).rejects.toMatchObject({
+      details: {
+        errorCode: 'REQUEST_CANCELLED',
+        retryable: false,
+      },
+    });
     expect(capturedSignal?.aborted).toBe(true);
     vi.unstubAllGlobals();
+  });
+
+  it('fails closed in scheduled recovery when original message context is missing', async () => {
+    const { runScheduledLifecycleRecovery } = await import('../src/worker/index');
+    const store = new InMemoryMessageLifecycleStore();
+    const mgr = new MessageLifecycleManager(store);
+    const t0 = 10_000_000;
+
+    await mgr.enqueue({
+      messageId: 'msg-missing-ctx',
+      idempotencyKey: 'idem-missing-ctx',
+      senderAgent: 'commander',
+      receiverAgent: 'developer',
+      deadlineAtMs: t0 + 60_000,
+      nowMs: t0,
+    });
+
+    const res = await runScheduledLifecycleRecovery({ AEGIS_ENV: 'development' }, t0 + 100, 20);
+    expect(res.redispatched).toBe(0);
+    expect(res.failed).toBeGreaterThanOrEqual(0);
+    expect((await store.get('msg-missing-ctx'))?.state).not.toBe('acknowledged');
   });
 });

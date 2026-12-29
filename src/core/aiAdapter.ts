@@ -347,7 +347,14 @@ export class GeminiModelAdapter implements AIProviderAdapter {
       const contentType = res.headers.get('content-type') ?? '';
       const rawText = await res.text();
       if (request.signal?.aborted) {
-        throw new Error('REQUEST_CANCELLED: Caller aborted Gemini request.');
+        throw new ProviderError({
+          provider: 'gemini',
+          model: this.config.model,
+          errorCode: 'REQUEST_CANCELLED',
+          httpStatus: 499,
+          retryable: false,
+          safeMessage: 'Caller aborted Gemini request.',
+        });
       }
       if (!contentType.includes('application/json')) {
         throw new ProviderError({
@@ -421,6 +428,16 @@ export class GeminiModelAdapter implements AIProviderAdapter {
     } catch (err) {
       if (err instanceof ProviderError || err instanceof QuotaPersistenceError) {
         throw err;
+      }
+      if (request.signal?.aborted) {
+        throw new ProviderError({
+          provider: 'gemini',
+          model: this.config.model,
+          errorCode: 'REQUEST_CANCELLED',
+          httpStatus: 499,
+          retryable: false,
+          safeMessage: 'Caller aborted Gemini request.',
+        });
       }
       if ((err as { name?: string })?.name === 'AbortError') {
         throw new ProviderError({
