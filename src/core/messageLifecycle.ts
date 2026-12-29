@@ -510,6 +510,9 @@ export class MessageLifecycleManager {
     nowMs = Date.now()
   ): Promise<LifecycleMessageRecord> {
     const existing = await this.requireRecord(messageId);
+    if (existing.state === 'acknowledged') {
+      return existing;
+    }
     if (nowMs > existing.deadlineAtMs) {
       const expired: LifecycleMessageRecord = {
         ...existing,
@@ -581,15 +584,18 @@ export class MessageLifecycleManager {
     onRedispatch?: (record: LifecycleMessageRecord) => Promise<void>
   ): Promise<{
     redispatched: number;
+    reconciled: number;
     expired: number;
     failed: number;
   }> {
     const { ready, expired } = await this.recoverPending(nowMs, workerId, 30_000, limit);
     let redispatched = 0;
+    let reconciled = 0;
     let failed = 0;
 
     for (const rec of ready) {
       try {
+        const claimBefore = await this.store.getExecutionClaim(rec.idempotencyKey, rec.receiverAgent);
         if (onRedispatch) {
           await onRedispatch(rec);
         }
@@ -597,14 +603,18 @@ export class MessageLifecycleManager {
         if (latest?.state === 'queued') {
           await this.markDispatched(rec.messageId, nowMs);
         }
-        redispatched += 1;
+        if (claimBefore?.status === 'completed' && latest?.state === 'acknowledged') {
+          reconciled += 1;
+        } else {
+          redispatched += 1;
+        }
       } catch (err) {
         await this.recordFailure(rec.messageId, (err as Error).message, nowMs);
         failed += 1;
       }
     }
 
-    return { redispatched, expired: expired.length, failed };
+    return { redispatched, reconciled, expired: expired.length, failed };
   }
 
   /**

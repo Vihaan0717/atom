@@ -483,7 +483,8 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
       onExecuteRecovered
     );
 
-    expect(recRes.redispatched).toBe(1);
+    expect(recRes.reconciled).toBe(1);
+    expect(recRes.redispatched).toBe(0);
     expect(onExecuteRecovered).not.toHaveBeenCalled();
     expect((await store.get('msg-crash-ack'))?.state).toBe('acknowledged');
     db.close();
@@ -618,5 +619,61 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
     expect(res.redispatched).toBe(1);
     expect(res.failed).toBe(0);
     expect((await store.get('msg-ack-in-batch'))?.state).toBe('acknowledged');
+  });
+
+  it('never reopens an acknowledged record on recordFailure and aborts ReactToolEngine on signal', async () => {
+    const store = new InMemoryMessageLifecycleStore();
+    const mgr = new MessageLifecycleManager(store);
+    const t0 = 12_000_000;
+
+    await mgr.enqueue({
+      messageId: 'msg-ack-immutable',
+      idempotencyKey: 'idem-ack-immutable',
+      senderAgent: 'commander',
+      receiverAgent: 'developer',
+      deadlineAtMs: t0 + 60_000,
+      nowMs: t0,
+    });
+    await mgr.markDispatched('msg-ack-immutable', t0 + 10);
+    await mgr.markAcknowledged('msg-ack-immutable', t0 + 20);
+    const afterFail = await mgr.recordFailure('msg-ack-immutable', 'LATE_ERROR', t0 + 30);
+    expect(afterFail.state).toBe('acknowledged');
+
+    const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+    const ac = new AbortController();
+    ac.abort();
+
+    const execRecord = {
+      id: 'exec-abort-1',
+      taskId: 'task-abort-1',
+      agentId: 'developer',
+      status: 'running',
+      turnCount: 0,
+      toolCallCount: 0,
+      tokensUsed: 0,
+    };
+    const mockRepo = {
+      createExecution: vi.fn().mockResolvedValue(execRecord),
+      getExecution: vi.fn().mockResolvedValue(execRecord),
+      updateExecution: vi.fn().mockResolvedValue({ ...execRecord, status: 'cancelled' }),
+      listToolCalls: vi.fn().mockResolvedValue([]),
+    };
+    const mockAi = { generate: vi.fn() };
+    const engine = new ReactToolEngine(
+      mockAi as never,
+      { listForAgent: vi.fn().mockReturnValue([]) } as never,
+      { checkPermission: vi.fn().mockReturnValue({ allowed: true }) } as never,
+      mockRepo as never
+    );
+
+    const execRes = await engine.execute({
+      taskId: 'task-abort-1',
+      agentId: 'developer',
+      objective: 'Should abort immediately',
+      memoryEnabled: false,
+      signal: ac.signal,
+    });
+    expect(execRes.execution.status).toBe('cancelled');
+    expect(mockAi.generate).not.toHaveBeenCalled();
   });
 });

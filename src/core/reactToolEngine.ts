@@ -45,6 +45,7 @@ export interface ReactExecutionInput {
   memoryEnabled?: boolean;
   memoryScope?: string;
   preferredLanguage?: SupportedVoiceLanguage;
+  signal?: AbortSignal;
 }
 
 export interface ReactExecutionResult {
@@ -226,6 +227,13 @@ export class ReactToolEngine {
     }
 
     for (let turn = exec.turnCount + 1; turn <= maxTurns; turn++) {
+      if (input.signal?.aborted) {
+        const cancelled = (await this.repo.updateExecution(exec.id, {
+          status: 'cancelled',
+          errorDetails: 'Execution aborted by lease-loss or caller signal.',
+        }))!;
+        return { execution: cancelled, toolCalls: await this.repo.listToolCalls(exec.id), retrievalRunId };
+      }
       // Check cancellation before each turn
       const latest = await this.repo.getExecution(exec.id);
       if (latest?.status === 'cancelled') {
@@ -267,6 +275,7 @@ export class ReactToolEngine {
         allowToolCalls: true,
         toolDeclarations,
         idempotencyKey: `${exec.id}:turn-${turn}`,
+        signal: input.signal,
       });
 
       if (aiRes.pausedForQuota) {

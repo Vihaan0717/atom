@@ -1904,13 +1904,28 @@ export async function runScheduledLifecycleRecovery(
             repos.tasks,
             recoverySkillRouter
           );
-          await recoveryEngine.execute({
-            taskId: originalMsg.taskId,
+          const run = await repos.runs.create({
+            id: `run-${crypto.randomUUID()}`,
             agentId: rec.receiverAgent,
-            objective: prompt,
-            memoryEnabled: true,
-            memoryScope: `agent:${rec.receiverAgent}`,
+            workflowId: originalMsg.workflowId,
+            status: 'running',
+            inputSummary: prompt,
+            startedAt: new Date().toISOString(),
           });
+          try {
+            const execRes = await recoveryEngine.execute({
+              taskId: originalMsg.taskId,
+              agentId: rec.receiverAgent,
+              objective: prompt,
+              memoryEnabled: true,
+              memoryScope: `agent:${rec.receiverAgent}`,
+              signal,
+            });
+            await repos.runs.complete(run.id, execRes.finalOutput ?? 'Recovered execution completed.');
+          } catch (err) {
+            await repos.runs.fail(run.id, (err as Error).message).catch(() => undefined);
+            throw err;
+          }
         }
       },
       { leaseOwner: `cron-${nowMs}`, nowMs }
