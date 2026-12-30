@@ -84,6 +84,7 @@ export interface ToolExecutionContext {
   browserPort?: BrowserAutomationPort;
   browserRepo?: BrowserObservationRepository;
   placesProvider?: PlacesProvider;
+  signal?: AbortSignal;
 }
 
 export interface ToolExecutionOutput {

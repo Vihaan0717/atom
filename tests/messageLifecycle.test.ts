@@ -738,4 +738,96 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
     expect((await store.get('msg-atomic-ack'))?.state).toBe('acknowledged');
     db.close();
   });
+
+  it('passes AbortSignal through ToolExecutionContext, stops tool work, and records outcome_unknown', async () => {
+    const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+    const ac = new AbortController();
+    let toolStopped = false;
+    let notifyToolStarted!: () => void;
+    const toolStarted = new Promise<void>((r) => {
+      notifyToolStarted = r;
+    });
+
+    const mockTool = {
+      id: 'mock_browser_action',
+      name: 'mock_browser_action',
+      description: 'Mock tool',
+      parameters: { type: 'object', properties: {} },
+      inputSchema: { type: 'object', properties: {}, required: [] },
+      allowedRoles: ['developer'],
+      requiredPermission: 'read_only',
+      timeoutMs: 5000,
+      idempotent: false,
+      execute: vi.fn().mockImplementation(async (_args: Record<string, unknown>, ctx: { signal?: AbortSignal }) => {
+        notifyToolStarted();
+        return new Promise((_resolve, reject) => {
+          ctx.signal?.addEventListener(
+            'abort',
+            () => {
+              toolStopped = true;
+              reject(new Error('TOOL_INNER_ABORTED'));
+            },
+            { once: true }
+          );
+        });
+      }),
+    };
+
+    const execRecord = {
+      id: 'exec-tool-abort',
+      taskId: 'task-tool-abort',
+      agentId: 'developer',
+      status: 'running',
+      turnCount: 0,
+      toolCallCount: 0,
+      tokensUsed: 0,
+    };
+    const updateToolCall = vi.fn().mockResolvedValue({});
+    const mockRepo = {
+      createExecution: vi.fn().mockResolvedValue(execRecord),
+      getExecution: vi.fn().mockResolvedValue(execRecord),
+      updateExecution: vi.fn().mockResolvedValue({ ...execRecord, status: 'cancelled' }),
+      recordToolCall: vi.fn().mockResolvedValue({ id: 'call-1' }),
+      getToolCallByIdempotency: vi.fn().mockResolvedValue(null),
+      updateToolCall,
+      listToolCalls: vi.fn().mockResolvedValue([]),
+    };
+    const mockAi = {
+      generate: vi.fn().mockResolvedValue({
+        provider: 'mock',
+        content: '',
+        tokensUsed: 10,
+        functionCalls: [{ name: 'mock_browser_action', args: {} }],
+      }),
+    };
+
+    const engine = new ReactToolEngine(
+      mockAi as never,
+      {
+        listForAgent: vi.fn().mockReturnValue([mockTool]),
+        get: vi.fn().mockReturnValue(mockTool),
+        getTool: vi.fn().mockReturnValue(mockTool),
+        getById: vi.fn().mockReturnValue(mockTool),
+      } as never,
+      { checkPermission: vi.fn().mockReturnValue({ allowed: true }) } as never,
+      mockRepo as never
+    );
+
+    const pending = engine.execute({
+      taskId: 'task-tool-abort',
+      agentId: 'developer',
+      objective: 'Run tool',
+      memoryEnabled: false,
+      signal: ac.signal,
+    });
+
+    await toolStarted;
+    ac.abort();
+    await expect(pending).rejects.toThrow(/TOOL_ABORTED/);
+    expect(toolStopped).toBe(true);
+    expect(updateToolCall).toHaveBeenCalledWith(
+      'call-1',
+      expect.objectContaining({ status: 'outcome_unknown' })
+    );
+  });
 });

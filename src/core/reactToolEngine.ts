@@ -446,6 +446,7 @@ export class ReactToolEngine {
             workspaceFiles: input.workspaceFiles,
             browserPort: this.browserPort,
             browserRepo: this.browserRepo,
+            signal: input.signal,
           },
           callRecord.id,
           maxObsBytes,
@@ -508,21 +509,20 @@ export class ReactToolEngine {
       if (signal?.aborted) {
         throw new Error('TOOL_ABORTED: Execution lease lost or caller aborted.');
       }
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
       try {
         const racers: Array<Promise<ToolExecutionOutput>> = [
           tool.execute(args, ctx),
-          new Promise<ToolExecutionOutput>((_, reject) =>
-            setTimeout(() => reject(new Error('TOOL_TIMEOUT')), tool.timeoutMs),
-          ),
+          new Promise<ToolExecutionOutput>((_, reject) => {
+            timeoutId = setTimeout(() => reject(new Error('TOOL_TIMEOUT')), tool.timeoutMs);
+          }),
         ];
         if (signal) {
           racers.push(
             new Promise<ToolExecutionOutput>((_, reject) => {
-              signal.addEventListener(
-                'abort',
-                () => reject(new Error('TOOL_ABORTED: Execution lease lost or caller aborted.')),
-                { once: true },
-              );
+              onAbort = () => reject(new Error('TOOL_ABORTED: Execution lease lost or caller aborted.'));
+              signal.addEventListener('abort', onAbort, { once: true });
             }),
           );
         }
@@ -531,6 +531,13 @@ export class ReactToolEngine {
         retries += 1;
       } catch (err) {
         if (err instanceof Error && err.message.startsWith('TOOL_ABORTED')) {
+          const msg = `[UNTRUSTED_TOOL_OBSERVATION tool=${tool.id}]\n{"errorCode":"tool_aborted","message":"Tool execution aborted by lease-loss or caller signal."}\n[/UNTRUSTED_TOOL_OBSERVATION]`;
+          await this.repo.updateToolCall(toolCallRecordId, {
+            status: tool.idempotent ? 'cancelled' : 'outcome_unknown',
+            retryCount: retries,
+            observationSummary: msg,
+            durationMs: Date.now() - start,
+          });
           throw err;
         }
         const isTimeout = err instanceof Error && err.message === 'TOOL_TIMEOUT';
