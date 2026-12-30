@@ -38,6 +38,7 @@ export interface ExecutionClaimRecord {
 
 export interface MessageLifecycleStore {
   upsert(record: LifecycleMessageRecord): Promise<void>;
+  updateIfNotAcknowledged(record: LifecycleMessageRecord): Promise<boolean>;
   get(messageId: string): Promise<LifecycleMessageRecord | null>;
   claimRecoverable(
     workerId: string,
@@ -71,6 +72,13 @@ export class InMemoryMessageLifecycleStore implements MessageLifecycleStore {
 
   async upsert(record: LifecycleMessageRecord): Promise<void> {
     this.records.set(record.messageId, Object.freeze({ ...record }));
+  }
+
+  async updateIfNotAcknowledged(record: LifecycleMessageRecord): Promise<boolean> {
+    const existing = this.records.get(record.messageId);
+    if (existing?.state === 'acknowledged') return false;
+    this.records.set(record.messageId, Object.freeze({ ...record }));
+    return true;
   }
 
   async get(messageId: string): Promise<LifecycleMessageRecord | null> {
@@ -237,6 +245,28 @@ export class D1MessageLifecycleStore implements MessageLifecycleStore {
       .all<Record<string, unknown>>();
     const row = res.results?.[0];
     return row ? this.mapRow(row) : null;
+  }
+
+  async updateIfNotAcknowledged(record: LifecycleMessageRecord): Promise<boolean> {
+    const res = await this.db
+      .prepare(
+        `UPDATE message_lifecycle
+         SET state = ?, attempts = ?, next_attempt_at_ms = ?,
+             lease_owner = ?, lease_expires_at_ms = ?, last_error = ?, updated_at = ?
+         WHERE message_id = ? AND state != 'acknowledged'`
+      )
+      .bind(
+        record.state,
+        record.attempts,
+        record.nextAttemptAtMs,
+        record.leaseOwner ?? null,
+        record.leaseExpiresAtMs ?? null,
+        record.lastError ?? null,
+        record.updatedAt,
+        record.messageId
+      )
+      .run();
+    return (res.meta?.changes ?? 0) === 1;
   }
 
   async claimRecoverable(
@@ -520,8 +550,8 @@ export class MessageLifecycleManager {
         lastError: error,
         updatedAt: new Date(nowMs).toISOString(),
       };
-      await this.store.upsert(expired);
-      return expired;
+      const updated = await this.store.updateIfNotAcknowledged(expired);
+      return updated ? expired : (await this.requireRecord(messageId));
     }
 
     if (existing.attempts >= existing.maxRetries) {
@@ -531,8 +561,8 @@ export class MessageLifecycleManager {
         lastError: error,
         updatedAt: new Date(nowMs).toISOString(),
       };
-      await this.store.upsert(dead);
-      return dead;
+      const updated = await this.store.updateIfNotAcknowledged(dead);
+      return updated ? dead : (await this.requireRecord(messageId));
     }
 
     const delay = computeBackoffDelayMs(existing.attempts, this.baseBackoffMs, this.maxBackoffMs);
@@ -543,8 +573,8 @@ export class MessageLifecycleManager {
       lastError: error,
       updatedAt: new Date(nowMs).toISOString(),
     };
-    await this.store.upsert(retryable);
-    return retryable;
+    const updated = await this.store.updateIfNotAcknowledged(retryable);
+    return updated ? retryable : (await this.requireRecord(messageId));
   }
 
   async recoverPending(

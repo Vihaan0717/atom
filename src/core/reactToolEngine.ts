@@ -427,6 +427,14 @@ export class ReactToolEngine {
           };
         }
 
+        if (input.signal?.aborted) {
+          const cancelled = (await this.repo.updateExecution(exec.id, {
+            status: 'cancelled',
+            errorDetails: 'Tool execution aborted by lease-loss or caller signal.',
+          }))!;
+          return { execution: cancelled, toolCalls: await this.repo.listToolCalls(exec.id), retrievalRunId };
+        }
+
         const obs = await this.executeToolWithTimeout(
           tool,
           call.arguments,
@@ -441,6 +449,7 @@ export class ReactToolEngine {
           },
           callRecord.id,
           maxObsBytes,
+          input.signal,
         );
         turnObservations.push(obs);
       }
@@ -489,22 +498,41 @@ export class ReactToolEngine {
     ctx: ToolExecutionContext,
     toolCallRecordId: string,
     maxObsBytes: number,
+    signal?: AbortSignal,
   ): Promise<string> {
     const start = Date.now();
     let retries = 0;
     let out: ToolExecutionOutput | null = null;
 
     while (retries <= 1) {
+      if (signal?.aborted) {
+        throw new Error('TOOL_ABORTED: Execution lease lost or caller aborted.');
+      }
       try {
-        out = await Promise.race([
+        const racers: Array<Promise<ToolExecutionOutput>> = [
           tool.execute(args, ctx),
           new Promise<ToolExecutionOutput>((_, reject) =>
             setTimeout(() => reject(new Error('TOOL_TIMEOUT')), tool.timeoutMs),
           ),
-        ]);
+        ];
+        if (signal) {
+          racers.push(
+            new Promise<ToolExecutionOutput>((_, reject) => {
+              signal.addEventListener(
+                'abort',
+                () => reject(new Error('TOOL_ABORTED: Execution lease lost or caller aborted.')),
+                { once: true },
+              );
+            }),
+          );
+        }
+        out = await Promise.race(racers);
         if (out.ok || !out.retryable || !tool.idempotent || retries === 1) break;
         retries += 1;
       } catch (err) {
+        if (err instanceof Error && err.message.startsWith('TOOL_ABORTED')) {
+          throw err;
+        }
         const isTimeout = err instanceof Error && err.message === 'TOOL_TIMEOUT';
         if (isTimeout && !tool.idempotent) {
           const msg = `[UNTRUSTED_TOOL_OBSERVATION tool=${tool.id}]\n{"errorCode":"outcome_unknown","message":"Non-idempotent tool timed out."}\n[/UNTRUSTED_TOOL_OBSERVATION]`;

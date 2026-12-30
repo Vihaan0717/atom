@@ -676,4 +676,66 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
     expect(execRes.execution.status).toBe('cancelled');
     expect(mockAi.generate).not.toHaveBeenCalled();
   });
+
+  it('atomically prevents recordFailure from overwriting acknowledged state on SQLite', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const { DatabaseSync } = await import('node:sqlite');
+
+    const db = new DatabaseSync(':memory:');
+    db.exec(readFileSync(resolve(process.cwd(), 'migrations/0016_message_lifecycle.sql'), 'utf8'));
+
+    const sqliteD1 = {
+      prepare(sql: string) {
+        return {
+          bind(...args: unknown[]) {
+            return {
+              async run() {
+                const info = db.prepare(sql).run(...(args as never[]));
+                return { meta: { changes: Number(info.changes ?? 0) } };
+              },
+              async all() {
+                return { results: db.prepare(sql).all(...(args as never[])) };
+              },
+            };
+          },
+          async all() {
+            return { results: db.prepare(sql).all() };
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    const store = new D1MessageLifecycleStore(sqliteD1);
+    const mgr = new MessageLifecycleManager(store);
+    const t0 = 13_000_000;
+
+    await mgr.enqueue({
+      messageId: 'msg-atomic-ack',
+      idempotencyKey: 'idem-atomic-ack',
+      senderAgent: 'commander',
+      receiverAgent: 'developer',
+      deadlineAtMs: t0 + 60_000,
+      nowMs: t0,
+    });
+    await mgr.markDispatched('msg-atomic-ack', t0 + 10);
+    await mgr.markAcknowledged('msg-atomic-ack', t0 + 20);
+
+    const overwritten = await store.updateIfNotAcknowledged({
+      messageId: 'msg-atomic-ack',
+      idempotencyKey: 'idem-atomic-ack',
+      senderAgent: 'commander',
+      receiverAgent: 'developer',
+      state: 'queued',
+      attempts: 1,
+      maxRetries: 3,
+      nextAttemptAtMs: t0 + 100,
+      deadlineAtMs: t0 + 60_000,
+      lastError: 'RACE_ERR',
+      updatedAt: new Date(t0 + 30).toISOString(),
+    });
+    expect(overwritten).toBe(false);
+    expect((await store.get('msg-atomic-ack'))?.state).toBe('acknowledged');
+    db.close();
+  });
 });
