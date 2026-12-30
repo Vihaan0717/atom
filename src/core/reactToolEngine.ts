@@ -533,7 +533,7 @@ export class ReactToolEngine {
         if (err instanceof Error && err.message.startsWith('TOOL_ABORTED')) {
           const msg = `[UNTRUSTED_TOOL_OBSERVATION tool=${tool.id}]\n{"errorCode":"tool_aborted","message":"Tool execution aborted by lease-loss or caller signal."}\n[/UNTRUSTED_TOOL_OBSERVATION]`;
           await this.repo.updateToolCall(toolCallRecordId, {
-            status: tool.idempotent ? 'cancelled' : 'outcome_unknown',
+            status: 'outcome_unknown',
             retryCount: retries,
             observationSummary: msg,
             durationMs: Date.now() - start,
@@ -561,6 +561,9 @@ export class ReactToolEngine {
           break;
         }
         retries += 1;
+      } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       }
     }
 

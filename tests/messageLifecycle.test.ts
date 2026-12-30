@@ -830,4 +830,79 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
       expect.objectContaining({ status: 'outcome_unknown' })
     );
   });
+
+  it('cleans up abort listeners when tool completes normally', async () => {
+    const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+    const ac = new AbortController();
+    const removeSpy = vi.spyOn(ac.signal, 'removeEventListener');
+
+    const mockTool = {
+      id: 'fast_tool',
+      name: 'fast_tool',
+      description: 'Fast tool',
+      parameters: { type: 'object', properties: {} },
+      inputSchema: { type: 'object', properties: {}, required: [] },
+      allowedRoles: ['developer'],
+      requiredPermission: 'read_only',
+      timeoutMs: 5000,
+      idempotent: true,
+      execute: vi.fn().mockResolvedValue({ ok: true, output: { done: true } }),
+    };
+
+    const execRecord = {
+      id: 'exec-fast',
+      taskId: 'task-fast',
+      agentId: 'developer',
+      status: 'running',
+      turnCount: 0,
+      toolCallCount: 0,
+      tokensUsed: 0,
+    };
+    const mockRepo = {
+      createExecution: vi.fn().mockResolvedValue(execRecord),
+      getExecution: vi.fn().mockResolvedValue(execRecord),
+      updateExecution: vi.fn().mockResolvedValue({ ...execRecord, status: 'completed' }),
+      recordToolCall: vi.fn().mockResolvedValue({ id: 'call-fast' }),
+      getToolCallByIdempotency: vi.fn().mockResolvedValue(null),
+      updateToolCall: vi.fn().mockResolvedValue({}),
+      listToolCalls: vi.fn().mockResolvedValue([]),
+    };
+    const mockAi = {
+      generate: vi
+        .fn()
+        .mockResolvedValueOnce({
+          provider: 'mock',
+          content: '',
+          tokensUsed: 5,
+          functionCalls: [{ name: 'fast_tool', args: {} }],
+        })
+        .mockResolvedValueOnce({
+          provider: 'mock',
+          content: 'Done.',
+          tokensUsed: 5,
+        }),
+    };
+
+    const engine = new ReactToolEngine(
+      mockAi as never,
+      {
+        listForAgent: vi.fn().mockReturnValue([mockTool]),
+        get: vi.fn().mockReturnValue(mockTool),
+        getTool: vi.fn().mockReturnValue(mockTool),
+        getById: vi.fn().mockReturnValue(mockTool),
+      } as never,
+      { checkPermission: vi.fn().mockReturnValue({ allowed: true }) } as never,
+      mockRepo as never
+    );
+
+    const res = await engine.execute({
+      taskId: 'task-fast',
+      agentId: 'developer',
+      objective: 'Run fast tool',
+      memoryEnabled: false,
+      signal: ac.signal,
+    });
+    expect(res.execution.status).toBe('completed');
+    expect(removeSpy).toHaveBeenCalledWith('abort', expect.any(Function));
+  });
 });
