@@ -1788,4 +1788,139 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
     expect(String(rejected[0]?.reason)).toContain('already decided');
     expect(approvedExecCount).toBe(1);
   });
+
+  it('atomically allows only one concurrent D1ToolExecutionRepository.decideApproval() on SQLite', async () => {
+    const { D1ToolExecutionRepository } = await import('../src/core/cap03Repositories');
+    const { DatabaseSync } = await import('node:sqlite');
+    const sqlite = new DatabaseSync(':memory:');
+    sqlite.exec(`
+      CREATE TABLE tool_approvals (
+        id TEXT PRIMARY KEY,
+        execution_id TEXT NOT NULL,
+        tool_call_id TEXT NOT NULL,
+        tool_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        args_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        decided_by TEXT,
+        decided_at TEXT,
+        reason TEXT,
+        created_at TEXT NOT NULL
+      );
+    `);
+
+    const makeD1 = () => ({
+      prepare: (sql: string) => ({
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        bind: (...args: any[]) => ({
+          run: async () => {
+            const info = sqlite.prepare(sql).run(...args);
+            return { meta: { changes: info.changes } };
+          },
+          first: async <T = unknown>() => (sqlite.prepare(sql).get(...args) as T | undefined) ?? null,
+          all: async <T = unknown>() => ({ results: sqlite.prepare(sql).all(...args) as T[] }),
+        }),
+      }),
+    });
+
+    const repoA = new D1ToolExecutionRepository(makeD1() as never);
+    const repoB = new D1ToolExecutionRepository(makeD1() as never);
+
+    await repoA.createApproval({
+      id: 'appr-d1-race',
+      executionId: 'exec-d1-appr',
+      toolCallId: 'tc-d1-appr',
+      toolId: 'some_tool',
+      agentId: 'developer',
+      argsJson: '{}',
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+    });
+
+    const results = await Promise.allSettled([
+      repoA.decideApproval('appr-d1-race', 'approved', 'owner@example.com'),
+      repoB.decideApproval('appr-d1-race', 'approved', 'owner@example.com'),
+    ]);
+
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected') as PromiseRejectedResult[];
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(String(rejected[0]?.reason)).toContain('already decided');
+    sqlite.close();
+  });
+
+  it('recovers resumeAfterApproval() if Worker crashed after decideApproval while toolCall is still pending', async () => {
+    const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+    const { InMemoryToolExecutionRepository } = await import('../src/core/cap03Repositories');
+    const repo = new InMemoryToolExecutionRepository();
+    let execCount = 0;
+
+    const tool = {
+      id: 'crash_recovery_approval_tool',
+      name: 'crash_recovery_approval_tool',
+      description: 'Requires approval',
+      idempotent: true,
+      requiresOwnerApproval: true,
+      allowedRoles: ['developer'],
+      requiredPermission: 'read_only' as const,
+      timeoutMs: 5000,
+      inputSchema: { type: 'object' as const, properties: {}, required: [] },
+      execute: async () => {
+        execCount += 1;
+        return { ok: true, output: { recovered: true } };
+      },
+    };
+
+    const engine = new ReactToolEngine(
+      {
+        generate: vi
+          .fn()
+          .mockResolvedValueOnce({
+            provider: 'mock',
+            content: '',
+            tokensUsed: 5,
+            functionCalls: [{ name: 'crash_recovery_approval_tool', args: {} }],
+          })
+          .mockResolvedValueOnce({
+            provider: 'mock',
+            content: 'Done.',
+            tokensUsed: 5,
+          }),
+      } as never,
+      {
+        get: () => tool,
+        getTool: () => tool,
+        listForAgent: () => [tool],
+      } as never,
+      { checkPermission: vi.fn().mockReturnValue({ allowed: true }) } as never,
+      repo,
+      { updateStatus: vi.fn().mockResolvedValue(undefined) } as never,
+    );
+
+    const first = await engine.execute({
+      taskId: 'task-appr-crash',
+      operationId: 'op-appr-crash',
+      agentId: 'developer',
+      objective: 'Run approval crash recovery',
+      memoryEnabled: false,
+      maxTurns: 2,
+    });
+
+    // Simulate crash right after decideApproval succeeded but before tool executed
+    await repo.decideApproval(first.pendingApproval!.id, 'approved', 'owner@example.com');
+
+    const recovered = await engine.resumeAfterApproval(
+      first.pendingApproval!.id,
+      'approved',
+      'owner@example.com',
+    );
+    expect(recovered.execution.status).toBe('completed');
+    expect(execCount).toBe(1);
+
+    // Subsequent retry after completion is rejected
+    await expect(
+      engine.resumeAfterApproval(first.pendingApproval!.id, 'approved', 'owner@example.com'),
+    ).rejects.toThrow('already decided');
+  });
 });

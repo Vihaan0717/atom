@@ -1114,12 +1114,16 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
         retrievalService,
       );
     }
-    const operationId =
+    const rawOperationId =
       (typeof (body as { operationId?: unknown }).operationId === 'string'
         ? (body as { operationId: string }).operationId
         : undefined) ??
       request.headers.get('x-idempotency-key') ??
       undefined;
+    const operationId = rawOperationId !== undefined ? rawOperationId.trim() : undefined;
+    if (operationId !== undefined && (operationId.length === 0 || !/^[a-zA-Z0-9._-]+$/.test(operationId))) {
+      return json({ error: 'Invalid operationId: must be non-empty and contain only [a-zA-Z0-9._-].' }, 400);
+    }
     const result = await engineForRequest.execute({
       taskId: body.taskId ?? (operationId ? `task-op-${operationId}` : `task-${crypto.randomUUID()}`),
       agentId: body.agentId as never,

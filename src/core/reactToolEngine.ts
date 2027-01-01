@@ -103,13 +103,23 @@ export class ReactToolEngine {
   ): Promise<ReactExecutionResult> {
     const existingApproval = await this.repo.getApproval(approvalId);
     if (!existingApproval) throw new Error('Approval record not found.');
-    if (existingApproval.status !== 'pending') {
+    const exec = await this.repo.getExecution(existingApproval.executionId);
+    if (!exec) throw new Error('Execution not found.');
+    const existingCalls = await this.repo.listToolCalls(exec.id);
+    const approvedCall = existingCalls.find((c) => c.id === existingApproval.toolCallId);
+
+    const isCrashRecovery =
+      decision === 'approved' &&
+      existingApproval.status === 'approved' &&
+      (approvedCall?.status === 'awaiting_approval' || approvedCall?.status === 'pending');
+
+    if (existingApproval.status !== 'pending' && !isCrashRecovery) {
       throw new Error(`Approval '${approvalId}' already decided (${existingApproval.status}).`);
     }
 
-    const updatedApproval = await this.repo.decideApproval(approvalId, decision, decidedBy, reason);
-    const exec = await this.repo.getExecution(existingApproval.executionId);
-    if (!exec) throw new Error('Execution not found.');
+    if (!isCrashRecovery) {
+      await this.repo.decideApproval(approvalId, decision, decidedBy, reason);
+    }
 
     if (decision === 'denied') {
       await this.repo.updateToolCall(existingApproval.toolCallId, {
@@ -159,8 +169,6 @@ export class ReactToolEngine {
       4096,
     );
 
-    const existingCalls = await this.repo.listToolCalls(exec.id);
-    const approvedCall = existingCalls.find((c) => c.id === existingApproval.toolCallId);
     const keyParts = approvedCall?.idempotencyKey.split(':') ?? [];
     const inferredOpId = keyParts.length === 4 ? keyParts[1] : undefined;
     const effectiveOperationId = operationId ?? inferredOpId;
