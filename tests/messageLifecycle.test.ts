@@ -2145,9 +2145,9 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
       durationMs: 0,
       createdAt: now,
     });
-    expect(await repoA.claimToolCallForExecution('tc-fence-2', 'owner-A2', 1)).toBe(true);
+    expect(await repoA.claimToolCallForExecution('tc-fence-2', 'owner-A2', 25)).toBe(true);
     expect(await repoA.markToolCallExecuting('tc-fence-2', 'owner-A2')).toBe(true);
-    await new Promise((r) => setTimeout(r, 15));
+    await new Promise((r) => setTimeout(r, 40));
     expect(await repoB.reconcileExpiredExecutingToolCall('tc-fence-2')).toBe(true);
 
     const calls2 = await repoB.listToolCalls('exec-fence-2');

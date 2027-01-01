@@ -208,6 +208,8 @@ export class ReactToolEngine {
       },
       existingApproval.toolCallId,
       4096,
+      undefined,
+      claimOwner,
     );
 
     const keyParts = approvedCall?.idempotencyKey.split(':') ?? [];
@@ -576,6 +578,7 @@ export class ReactToolEngine {
     toolCallRecordId: string,
     maxObsBytes: number,
     signal?: AbortSignal,
+    claimOwner?: string,
   ): Promise<string> {
     const start = Date.now();
     let retries = 0;
@@ -585,8 +588,18 @@ export class ReactToolEngine {
       let toolStarted = false;
       let toolSettled = false;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      let heartbeatId: ReturnType<typeof setInterval> | undefined;
       let onAbort: (() => void) | undefined;
       const attemptController = new AbortController();
+      if (claimOwner) {
+        heartbeatId = setInterval(() => {
+          void this.repo.renewToolCallLease(toolCallRecordId, claimOwner, 60_000).then((ok) => {
+            if (!ok) {
+              attemptController.abort(new Error('LEASE_LOST'));
+            }
+          });
+        }, 20_000);
+      }
       try {
         if (signal?.aborted) {
           throw new Error('TOOL_ABORTED: Execution lease lost or caller aborted.');
@@ -632,12 +645,26 @@ export class ReactToolEngine {
             ? 'Tool execution aborted by lease-loss or caller signal.'
             : 'Tool execution aborted before startup.';
           const msg = `[UNTRUSTED_TOOL_OBSERVATION tool=${tool.id}]\n{"errorCode":"${errorCode}","message":"${message}"}\n[/UNTRUSTED_TOOL_OBSERVATION]`;
-          await this.repo.updateToolCall(toolCallRecordId, {
-            status,
-            retryCount: retries,
-            observationSummary: msg,
-            durationMs: Date.now() - start,
-          });
+          if (claimOwner) {
+            const ok =
+              status === 'outcome_unknown'
+                ? await this.repo.markOutcomeUnknownIfOwner(toolCallRecordId, claimOwner, msg, Date.now() - start)
+                : await this.repo.failToolCallIfOwner(toolCallRecordId, claimOwner, {
+                    observationSummary: msg,
+                    durationMs: Date.now() - start,
+                    retryCount: retries,
+                  });
+            if (!ok) {
+              throw new Error(`TOOL_CALL_OWNERSHIP_LOST: Failed to persist abort for '${toolCallRecordId}'.`);
+            }
+          } else {
+            await this.repo.updateToolCall(toolCallRecordId, {
+              status,
+              retryCount: retries,
+              observationSummary: msg,
+              durationMs: Date.now() - start,
+            });
+          }
           throw err;
         }
         const isTimeout = err instanceof Error && err.message === 'TOOL_TIMEOUT';
@@ -646,13 +673,25 @@ export class ReactToolEngine {
             ? 'Non-idempotent tool timed out.'
             : 'Tool timed out without settling; retry skipped to prevent overlapping execution.';
           const msg = `[UNTRUSTED_TOOL_OBSERVATION tool=${tool.id}]\n{"errorCode":"outcome_unknown","message":"${message}"}\n[/UNTRUSTED_TOOL_OBSERVATION]`;
-          await this.repo.updateToolCall(toolCallRecordId, {
-            status: 'outcome_unknown',
-            retryCount: retries,
-            observationSummary: msg,
-            durationMs: Date.now() - start,
-            completedAt: new Date().toISOString(),
-          });
+          if (claimOwner) {
+            const ok = await this.repo.markOutcomeUnknownIfOwner(
+              toolCallRecordId,
+              claimOwner,
+              msg,
+              Date.now() - start,
+            );
+            if (!ok) {
+              throw new Error(`TOOL_CALL_OWNERSHIP_LOST: Failed to persist outcome_unknown for '${toolCallRecordId}'.`);
+            }
+          } else {
+            await this.repo.updateToolCall(toolCallRecordId, {
+              status: 'outcome_unknown',
+              retryCount: retries,
+              observationSummary: msg,
+              durationMs: Date.now() - start,
+              completedAt: new Date().toISOString(),
+            });
+          }
           return msg;
         }
         if (!tool.idempotent || retries === 1) {
@@ -665,6 +704,7 @@ export class ReactToolEngine {
         }
         retries += 1;
       } finally {
+        if (heartbeatId !== undefined) clearInterval(heartbeatId);
         if (timeoutId !== undefined) clearTimeout(timeoutId);
         if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       }
@@ -675,13 +715,30 @@ export class ReactToolEngine {
     const bounded = redacted.length > maxObsBytes ? `${redacted.slice(0, maxObsBytes)}...[TRUNCATED]` : redacted;
     const obs = `[UNTRUSTED_TOOL_OBSERVATION tool=${tool.id}]\n${bounded}\n[/UNTRUSTED_TOOL_OBSERVATION]`;
 
-    await this.repo.updateToolCall(toolCallRecordId, {
-      status: out?.ok ? 'completed' : 'failed',
-      retryCount: retries,
-      observationSummary: obs,
-      durationMs: Date.now() - start,
-      completedAt: new Date().toISOString(),
-    });
+    if (claimOwner) {
+      const ok = out?.ok
+        ? await this.repo.completeToolCallIfOwner(toolCallRecordId, claimOwner, {
+            observationSummary: obs,
+            durationMs: Date.now() - start,
+            retryCount: retries,
+          })
+        : await this.repo.failToolCallIfOwner(toolCallRecordId, claimOwner, {
+            observationSummary: obs,
+            durationMs: Date.now() - start,
+            retryCount: retries,
+          });
+      if (!ok) {
+        throw new Error(`TOOL_CALL_OWNERSHIP_LOST: Failed to persist final status for '${toolCallRecordId}'.`);
+      }
+    } else {
+      await this.repo.updateToolCall(toolCallRecordId, {
+        status: out?.ok ? 'completed' : 'failed',
+        retryCount: retries,
+        observationSummary: obs,
+        durationMs: Date.now() - start,
+        completedAt: new Date().toISOString(),
+      });
+    }
     return obs;
   }
 }

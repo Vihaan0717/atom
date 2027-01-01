@@ -294,22 +294,23 @@ export class D1ToolExecutionRepository implements ToolExecutionRepository {
       .prepare(
         `UPDATE tool_calls
          SET status = 'executing', execution_started_at = ?
-         WHERE id = ? AND claim_owner = ? AND status = 'claimed'`,
+         WHERE id = ? AND claim_owner = ? AND status = 'claimed' AND lease_expires_at > ?`,
       )
-      .bind(nowIso, id, ownerId)
+      .bind(nowIso, id, ownerId, nowIso)
       .run();
     return (res.meta?.changes ?? 0) === 1;
   }
 
   async renewToolCallLease(id: string, ownerId: string, leaseMs = 60_000): Promise<boolean> {
+    const nowIso = new Date().toISOString();
     const expiresAt = new Date(Date.now() + leaseMs).toISOString();
     const res = await this.db
       .prepare(
         `UPDATE tool_calls
          SET lease_expires_at = ?
-         WHERE id = ? AND claim_owner = ? AND status IN ('claimed', 'executing')`,
+         WHERE id = ? AND claim_owner = ? AND status IN ('claimed', 'executing') AND lease_expires_at > ?`,
       )
-      .bind(expiresAt, id, ownerId)
+      .bind(expiresAt, id, ownerId, nowIso)
       .run();
     return (res.meta?.changes ?? 0) === 1;
   }
@@ -324,9 +325,9 @@ export class D1ToolExecutionRepository implements ToolExecutionRepository {
       .prepare(
         `UPDATE tool_calls
          SET status = 'completed', observation_summary = ?, duration_ms = ?, retry_count = ?, completed_at = ?
-         WHERE id = ? AND claim_owner = ? AND status IN ('claimed', 'executing')`,
+         WHERE id = ? AND claim_owner = ? AND status IN ('claimed', 'executing') AND lease_expires_at > ?`,
       )
-      .bind(patch.observationSummary, patch.durationMs, patch.retryCount, nowIso, id, ownerId)
+      .bind(patch.observationSummary, patch.durationMs, patch.retryCount, nowIso, id, ownerId, nowIso)
       .run();
     return (res.meta?.changes ?? 0) === 1;
   }
@@ -341,9 +342,9 @@ export class D1ToolExecutionRepository implements ToolExecutionRepository {
       .prepare(
         `UPDATE tool_calls
          SET status = 'failed', observation_summary = ?, duration_ms = ?, retry_count = ?, completed_at = ?
-         WHERE id = ? AND claim_owner = ? AND status IN ('claimed', 'executing')`,
+         WHERE id = ? AND claim_owner = ? AND status IN ('claimed', 'executing') AND lease_expires_at > ?`,
       )
-      .bind(patch.observationSummary, patch.durationMs, patch.retryCount, nowIso, id, ownerId)
+      .bind(patch.observationSummary, patch.durationMs, patch.retryCount, nowIso, id, ownerId, nowIso)
       .run();
     return (res.meta?.changes ?? 0) === 1;
   }
@@ -359,9 +360,9 @@ export class D1ToolExecutionRepository implements ToolExecutionRepository {
       .prepare(
         `UPDATE tool_calls
          SET status = 'outcome_unknown', observation_summary = ?, duration_ms = ?, completed_at = ?
-         WHERE id = ? AND claim_owner = ? AND status IN ('claimed', 'executing')`,
+         WHERE id = ? AND claim_owner = ? AND status IN ('claimed', 'executing') AND lease_expires_at > ?`,
       )
-      .bind(observationSummary, durationMs, nowIso, id, ownerId)
+      .bind(observationSummary, durationMs, nowIso, id, ownerId, nowIso)
       .run();
     return (res.meta?.changes ?? 0) === 1;
   }
@@ -373,7 +374,7 @@ export class D1ToolExecutionRepository implements ToolExecutionRepository {
          SET status = 'outcome_unknown',
              observation_summary = 'Execution lease expired while executing; marked outcome_unknown.',
              completed_at = ?
-         WHERE id = ? AND status IN ('executing', 'pending') AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`,
+         WHERE id = ? AND status = 'executing' AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`,
       )
       .bind(nowIso, id, nowIso)
       .run();
@@ -546,17 +547,27 @@ export class InMemoryToolExecutionRepository implements ToolExecutionRepository 
   }
   async markToolCallExecuting(id: string, ownerId: string): Promise<boolean> {
     const cur = this.calls.get(id);
-    if (!cur || cur.status !== 'claimed' || cur.claimOwner !== ownerId) return false;
+    const nowIso = new Date().toISOString();
+    if (!cur || cur.status !== 'claimed' || cur.claimOwner !== ownerId || !cur.leaseExpiresAt || cur.leaseExpiresAt <= nowIso) {
+      return false;
+    }
     this.calls.set(id, {
       ...cur,
       status: 'executing',
-      executionStartedAt: new Date().toISOString(),
+      executionStartedAt: nowIso,
     });
     return true;
   }
   async renewToolCallLease(id: string, ownerId: string, leaseMs = 60_000): Promise<boolean> {
     const cur = this.calls.get(id);
-    if (!cur || cur.claimOwner !== ownerId || (cur.status !== 'claimed' && cur.status !== 'executing')) {
+    const nowIso = new Date().toISOString();
+    if (
+      !cur ||
+      cur.claimOwner !== ownerId ||
+      (cur.status !== 'claimed' && cur.status !== 'executing') ||
+      !cur.leaseExpiresAt ||
+      cur.leaseExpiresAt <= nowIso
+    ) {
       return false;
     }
     this.calls.set(id, { ...cur, leaseExpiresAt: new Date(Date.now() + leaseMs).toISOString() });
@@ -568,7 +579,14 @@ export class InMemoryToolExecutionRepository implements ToolExecutionRepository 
     patch: { observationSummary: string; durationMs: number; retryCount: number },
   ): Promise<boolean> {
     const cur = this.calls.get(id);
-    if (!cur || cur.claimOwner !== ownerId || (cur.status !== 'claimed' && cur.status !== 'executing')) {
+    const nowIso = new Date().toISOString();
+    if (
+      !cur ||
+      cur.claimOwner !== ownerId ||
+      (cur.status !== 'claimed' && cur.status !== 'executing') ||
+      !cur.leaseExpiresAt ||
+      cur.leaseExpiresAt <= nowIso
+    ) {
       return false;
     }
     this.calls.set(id, {
@@ -577,7 +595,7 @@ export class InMemoryToolExecutionRepository implements ToolExecutionRepository 
       observationSummary: patch.observationSummary,
       durationMs: patch.durationMs,
       retryCount: patch.retryCount,
-      completedAt: new Date().toISOString(),
+      completedAt: nowIso,
     });
     return true;
   }
@@ -587,7 +605,14 @@ export class InMemoryToolExecutionRepository implements ToolExecutionRepository 
     patch: { observationSummary: string; durationMs: number; retryCount: number },
   ): Promise<boolean> {
     const cur = this.calls.get(id);
-    if (!cur || cur.claimOwner !== ownerId || (cur.status !== 'claimed' && cur.status !== 'executing')) {
+    const nowIso = new Date().toISOString();
+    if (
+      !cur ||
+      cur.claimOwner !== ownerId ||
+      (cur.status !== 'claimed' && cur.status !== 'executing') ||
+      !cur.leaseExpiresAt ||
+      cur.leaseExpiresAt <= nowIso
+    ) {
       return false;
     }
     this.calls.set(id, {
@@ -596,7 +621,7 @@ export class InMemoryToolExecutionRepository implements ToolExecutionRepository 
       observationSummary: patch.observationSummary,
       durationMs: patch.durationMs,
       retryCount: patch.retryCount,
-      completedAt: new Date().toISOString(),
+      completedAt: nowIso,
     });
     return true;
   }
@@ -607,7 +632,14 @@ export class InMemoryToolExecutionRepository implements ToolExecutionRepository 
     durationMs = 0,
   ): Promise<boolean> {
     const cur = this.calls.get(id);
-    if (!cur || cur.claimOwner !== ownerId || (cur.status !== 'claimed' && cur.status !== 'executing')) {
+    const nowIso = new Date().toISOString();
+    if (
+      !cur ||
+      cur.claimOwner !== ownerId ||
+      (cur.status !== 'claimed' && cur.status !== 'executing') ||
+      !cur.leaseExpiresAt ||
+      cur.leaseExpiresAt <= nowIso
+    ) {
       return false;
     }
     this.calls.set(id, {
@@ -615,13 +647,13 @@ export class InMemoryToolExecutionRepository implements ToolExecutionRepository 
       status: 'outcome_unknown',
       observationSummary,
       durationMs,
-      completedAt: new Date().toISOString(),
+      completedAt: nowIso,
     });
     return true;
   }
   async reconcileExpiredExecutingToolCall(id: string, nowIso = new Date().toISOString()): Promise<boolean> {
     const cur = this.calls.get(id);
-    if (!cur || (cur.status !== 'executing' && cur.status !== 'pending')) return false;
+    if (!cur || cur.status !== 'executing') return false;
     if (cur.leaseExpiresAt && cur.leaseExpiresAt > nowIso) return false;
     this.calls.set(id, {
       ...cur,
