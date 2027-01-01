@@ -1040,10 +1040,26 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   if (path === '/api/intent/route' && request.method === 'POST') {
     const body = (await request.json().catch(() => null)) as {
       input?: string;
-      context?: { previousAgent?: string; previousObjective?: string };
+      context?: { previousAgent?: unknown; previousObjective?: unknown };
     } | null;
     if (!body || typeof body.input !== 'string') {
       return json({ error: 'input string is required' }, 400);
+    }
+    const VALID_INTENT_AGENTS = new Set([
+      'jarvis',
+      'commander',
+      'research',
+      'developer',
+      'analyst',
+      'auditor',
+      'automation',
+      'memory',
+      'document',
+    ]);
+    if (body.context?.previousAgent !== undefined) {
+      if (typeof body.context.previousAgent !== 'string' || !VALID_INTENT_AGENTS.has(body.context.previousAgent)) {
+        return json({ error: 'Invalid context.previousAgent' }, 400);
+      }
     }
     const route = routeIntent(body.input, body.context as never);
     return json({ route }, 200);

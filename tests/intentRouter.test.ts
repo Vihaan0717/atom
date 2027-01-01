@@ -51,4 +51,23 @@ describe('Week 1 — Online Intent Routing', () => {
     expect(res.targetAgent).toBe('jarvis');
     expect(res.needsClarification).toBe(false);
   });
+
+  it('protects POST /api/intent/route behind Worker authentication', async () => {
+    const { handleRequest } = await import('../src/worker/index');
+    const env = {
+      ENVIRONMENT: 'development',
+      MEMORY_FIRST_ENABLED: 'true',
+      PROTOCOL_SIGNING_SECRET: 'test-protocol-secret-at-least-32-chars!!',
+    } as never;
+
+    const unauthRes = await handleRequest(
+      new Request('http://localhost/api/intent/route', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ input: 'also check that next', context: { previousAgent: 'developer' } }),
+      }),
+      env,
+    );
+    expect(unauthRes.status).toBe(401);
+  });
 });

@@ -248,6 +248,14 @@ export class D1ToolExecutionRepository implements ToolExecutionRepository {
     return (results ?? []).map(rowToToolCall);
   }
 
+  async claimToolCallForExecution(id: string): Promise<boolean> {
+    const res = await this.db
+      .prepare(`UPDATE tool_calls SET status = 'pending' WHERE id = ? AND status = 'awaiting_approval'`)
+      .bind(id)
+      .run();
+    return (res.meta?.changes ?? 0) === 1;
+  }
+
   async createApproval(approval: ToolApprovalRecord): Promise<ToolApprovalRecord> {
     await this.db
       .prepare(
@@ -389,6 +397,12 @@ export class InMemoryToolExecutionRepository implements ToolExecutionRepository 
   }
   async listToolCalls(executionId: string): Promise<ToolCallRecord[]> {
     return Array.from(this.calls.values()).filter((c) => c.executionId === executionId);
+  }
+  async claimToolCallForExecution(id: string): Promise<boolean> {
+    const cur = this.calls.get(id);
+    if (!cur || cur.status !== 'awaiting_approval') return false;
+    this.calls.set(id, { ...cur, status: 'pending' });
+    return true;
   }
   async createApproval(approval: ToolApprovalRecord): Promise<ToolApprovalRecord> {
     this.approvals.set(approval.id, { ...approval });

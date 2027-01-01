@@ -163,9 +163,26 @@ export class ReactToolEngine {
       return { execution: blocked, toolCalls: await this.repo.listToolCalls(exec.id) };
     }
 
-    await this.repo.updateToolCall(existingApproval.toolCallId, {
-      status: 'pending',
-    });
+    const repoWithClaim = this.repo as unknown as {
+      claimToolCallForExecution?: (id: string) => Promise<boolean>;
+    };
+    if (typeof repoWithClaim.claimToolCallForExecution === 'function') {
+      const claimed = await repoWithClaim.claimToolCallForExecution(existingApproval.toolCallId);
+      if (!claimed) {
+        await this.repo.updateToolCall(existingApproval.toolCallId, {
+          status: 'outcome_unknown',
+          observationSummary: 'Concurrent recovery or prior execution already claimed this tool call; marked outcome_unknown.',
+          completedAt: new Date().toISOString(),
+        });
+        throw new Error(
+          `OUTCOME_UNKNOWN_LOCKED: Approved tool call '${existingApproval.toolCallId}' could not be atomically claimed.`,
+        );
+      }
+    } else {
+      await this.repo.updateToolCall(existingApproval.toolCallId, {
+        status: 'pending',
+      });
+    }
 
     const args = JSON.parse(existingApproval.argsJson) as Record<string, unknown>;
     const obsText = await this.executeToolWithTimeout(

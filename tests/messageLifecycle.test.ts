@@ -1923,4 +1923,71 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
       engine.resumeAfterApproval(first.pendingApproval!.id, 'approved', 'owner@example.com'),
     ).rejects.toThrow('already decided');
   });
+
+  it('atomically allows only one concurrent D1ToolExecutionRepository.claimToolCallForExecution() on SQLite', async () => {
+    const { D1ToolExecutionRepository } = await import('../src/core/cap03Repositories');
+    const { DatabaseSync } = await import('node:sqlite');
+    const sqlite = new DatabaseSync(':memory:');
+    sqlite.exec(`
+      CREATE TABLE tool_calls (
+        id TEXT PRIMARY KEY,
+        execution_id TEXT NOT NULL,
+        turn_number INTEGER NOT NULL,
+        call_id TEXT NOT NULL,
+        tool_id TEXT NOT NULL,
+        args_hash TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        policy_decision TEXT NOT NULL,
+        policy_reason TEXT NOT NULL,
+        status TEXT NOT NULL,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        observation_summary TEXT,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+    `);
+
+    const makeD1 = () => ({
+      prepare: (sql: string) => ({
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        bind: (...args: any[]) => ({
+          run: async () => {
+            const info = sqlite.prepare(sql).run(...args);
+            return { meta: { changes: info.changes } };
+          },
+          first: async <T = unknown>() => (sqlite.prepare(sql).get(...args) as T | undefined) ?? null,
+          all: async <T = unknown>() => ({ results: sqlite.prepare(sql).all(...args) as T[] }),
+        }),
+      }),
+    });
+
+    const repoA = new D1ToolExecutionRepository(makeD1() as never);
+    const repoB = new D1ToolExecutionRepository(makeD1() as never);
+
+    await repoA.recordToolCall({
+      id: 'tc-claim-1',
+      executionId: 'exec-claim-1',
+      turnNumber: 1,
+      callId: 'call-claim-1',
+      toolId: 'some_tool',
+      argsHash: 'hash-claim-1',
+      idempotencyKey: 'idem-claim-key',
+      policyDecision: 'AWAITING_APPROVAL',
+      policyReason: 'Owner approval required',
+      status: 'awaiting_approval',
+      retryCount: 0,
+      durationMs: 0,
+      createdAt: new Date().toISOString(),
+    });
+
+    const [claimA, claimB] = await Promise.all([
+      repoA.claimToolCallForExecution('tc-claim-1'),
+      repoB.claimToolCallForExecution('tc-claim-1'),
+    ]);
+
+    expect([claimA, claimB].filter(Boolean)).toHaveLength(1);
+    expect([claimA, claimB].filter((x) => !x)).toHaveLength(1);
+    sqlite.close();
+  });
 });
