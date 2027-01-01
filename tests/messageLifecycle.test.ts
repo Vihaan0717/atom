@@ -1272,4 +1272,44 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
       expect.objectContaining({ status: 'failed' }),
     );
   });
+
+  it('enforces outcome_unknown idempotency lock inside InMemoryToolExecutionRepository.recordToolCall()', async () => {
+    const { InMemoryToolExecutionRepository } = await import('../src/core/cap03Repositories');
+    const repo = new InMemoryToolExecutionRepository();
+    const now = new Date().toISOString();
+
+    await repo.recordToolCall({
+      id: 'tc-lock-1',
+      executionId: 'exec-lock-1',
+      turnNumber: 1,
+      callId: 'call-1',
+      toolId: 'some_tool',
+      argsHash: 'hash-1',
+      idempotencyKey: 'idem-lock-key',
+      policyDecision: 'ALLOW',
+      policyReason: 'ok',
+      status: 'outcome_unknown',
+      retryCount: 0,
+      durationMs: 100,
+      createdAt: now,
+    });
+
+    await expect(
+      repo.recordToolCall({
+        id: 'tc-lock-2',
+        executionId: 'exec-lock-2',
+        turnNumber: 1,
+        callId: 'call-2',
+        toolId: 'some_tool',
+        argsHash: 'hash-1',
+        idempotencyKey: 'idem-lock-key',
+        policyDecision: 'ALLOW',
+        policyReason: 'ok',
+        status: 'pending',
+        retryCount: 0,
+        durationMs: 0,
+        createdAt: now,
+      }),
+    ).rejects.toThrow('OUTCOME_UNKNOWN_LOCKED');
+  });
 });

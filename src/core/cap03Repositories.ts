@@ -162,6 +162,12 @@ export class D1ToolExecutionRepository implements ToolExecutionRepository {
   }
 
   async recordToolCall(call: ToolCallRecord): Promise<ToolCallRecord> {
+    const existing = await this.getToolCallByIdempotency(call.idempotencyKey);
+    if (existing?.status === 'outcome_unknown') {
+      throw new Error(
+        `OUTCOME_UNKNOWN_LOCKED: Tool call '${call.idempotencyKey}' has outcome_unknown and cannot be re-executed without explicit reconciliation.`,
+      );
+    }
     await this.db
       .prepare(
         `INSERT INTO tool_calls (
@@ -343,6 +349,11 @@ export class InMemoryToolExecutionRepository implements ToolExecutionRepository 
   }
   async recordToolCall(call: ToolCallRecord): Promise<ToolCallRecord> {
     const existing = await this.getToolCallByIdempotency(call.idempotencyKey);
+    if (existing?.status === 'outcome_unknown') {
+      throw new Error(
+        `OUTCOME_UNKNOWN_LOCKED: Tool call '${call.idempotencyKey}' has outcome_unknown and cannot be re-executed without explicit reconciliation.`,
+      );
+    }
     if (existing) return existing;
     this.calls.set(call.id, { ...call });
     return { ...call };
