@@ -89,6 +89,7 @@ import {
   redactSensitiveText,
 } from '../core/evaluationEngine';
 import { ReactToolEngine } from '../core/reactToolEngine';
+import { routeIntent } from '../core/intentRouter';
 import { Cap03ToolRegistry } from '../core/toolRegistry';
 import {
   JarvisSkillRouter,
@@ -1034,6 +1035,18 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
     const art = await browserObsRepo.getArtifact(artifactMatch[1]);
     if (!art) return json({ error: 'Artifact not found.' }, 404);
     return json({ artifact: art });
+  }
+
+  if (path === '/api/intent/route' && request.method === 'POST') {
+    const body = (await request.json().catch(() => null)) as {
+      input?: string;
+      context?: { previousAgent?: string; previousObjective?: string };
+    } | null;
+    if (!body || typeof body.input !== 'string') {
+      return json({ error: 'input string is required' }, 400);
+    }
+    const route = routeIntent(body.input, body.context as never);
+    return json({ route }, 200);
   }
 
   if (path === '/api/executions/react' && request.method === 'POST') {
