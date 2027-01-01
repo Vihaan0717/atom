@@ -588,21 +588,37 @@ export class ReactToolEngine {
       let toolStarted = false;
       let toolSettled = false;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
-      let heartbeatId: ReturnType<typeof setInterval> | undefined;
+      let heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
+      let heartbeatStopped = false;
       let onAbort: (() => void) | undefined;
       const attemptController = new AbortController();
       const racers: Array<Promise<ToolExecutionOutput>> = [];
       if (claimOwner) {
         racers.push(
           new Promise<ToolExecutionOutput>((_, reject) => {
-            heartbeatId = setInterval(() => {
-              void this.repo.renewToolCallLease(toolCallRecordId, claimOwner, 60_000).then((ok) => {
-                if (!ok) {
-                  attemptController.abort(new Error('LEASE_LOST'));
-                  reject(new Error('LEASE_LOST: Execution lease lost during tool execution.'));
-                }
-              });
-            }, 20_000);
+            const scheduleNextHeartbeat = () => {
+              if (heartbeatStopped) return;
+              heartbeatTimer = setTimeout(() => {
+                if (heartbeatStopped) return;
+                this.repo
+                  .renewToolCallLease(toolCallRecordId, claimOwner, 60_000)
+                  .then((ok) => {
+                    if (heartbeatStopped) return;
+                    if (!ok) {
+                      attemptController.abort(new Error('LEASE_LOST'));
+                      reject(new Error('LEASE_LOST: Execution lease lost during tool execution.'));
+                      return;
+                    }
+                    scheduleNextHeartbeat();
+                  })
+                  .catch(() => {
+                    if (heartbeatStopped) return;
+                    attemptController.abort(new Error('LEASE_LOST'));
+                    reject(new Error('LEASE_LOST: Execution lease renewal threw during tool execution.'));
+                  });
+              }, 20_000);
+            };
+            scheduleNextHeartbeat();
           }),
         );
       }
@@ -712,7 +728,8 @@ export class ReactToolEngine {
         }
         retries += 1;
       } finally {
-        if (heartbeatId !== undefined) clearInterval(heartbeatId);
+        heartbeatStopped = true;
+        if (heartbeatTimer !== undefined) clearTimeout(heartbeatTimer);
         if (timeoutId !== undefined) clearTimeout(timeoutId);
         if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       }
