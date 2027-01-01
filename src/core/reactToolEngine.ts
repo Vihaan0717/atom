@@ -46,6 +46,7 @@ export interface ReactExecutionInput {
   memoryScope?: string;
   preferredLanguage?: SupportedVoiceLanguage;
   signal?: AbortSignal;
+  operationId?: string;
 }
 
 export interface ReactExecutionResult {
@@ -68,7 +69,7 @@ export class ReactToolEngine {
     private readonly browserRepo?: BrowserObservationRepository,
     private readonly memoryRepo?: KnowledgeMemoryRepository,
     private readonly retrievalService?: HybridRetrievalService,
-  ) {}
+  ) { }
 
   async execute(input: ReactExecutionInput): Promise<ReactExecutionResult> {
     const now = new Date().toISOString();
@@ -219,7 +220,7 @@ export class ReactToolEngine {
             citationIds: rr.chunks.map((_, i) => `cit-${i + 1}`),
             createdAt: new Date().toISOString(),
           };
-          await this.memoryRepo.saveRetrievalRun(run).catch(() => {/* log silently */});
+          await this.memoryRepo.saveRetrievalRun(run).catch(() => {/* log silently */ });
         }
       } catch {
         // memory_injection_failed — continue without memory context
@@ -333,7 +334,8 @@ export class ReactToolEngine {
         }
 
         const argsHash = await computeSha256Hex(JSON.stringify(call.arguments));
-        const idempotencyKey = `${input.taskId}:${call.toolName}:${argsHash}`;
+        const opScope = input.operationId ? `:${input.operationId}` : '';
+        const idempotencyKey = `${input.taskId}${opScope}:${call.toolName}:${argsHash}`;
 
         const tool = this.registry.get(call.toolName);
         if (!tool) {

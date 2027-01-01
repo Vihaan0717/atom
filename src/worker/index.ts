@@ -1927,6 +1927,7 @@ export async function runScheduledLifecycleRecovery(
               memoryScope: `agent:${rec.receiverAgent}`,
               signal,
               taskPermissions,
+              operationId: originalMsg.idempotencyKey ?? originalMsg.id,
             });
             await repos.runs.complete(run.id, execRes.finalOutput ?? 'Recovered execution completed.');
           } catch (err) {

@@ -1554,4 +1554,73 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
 
     expect(executeCount).toBe(1);
   });
+
+  it('allows distinct operationId steps within the same taskId to execute independently', async () => {
+    const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+    const { InMemoryToolExecutionRepository } = await import('../src/core/cap03Repositories');
+    const repo = new InMemoryToolExecutionRepository();
+    let executeCount = 0;
+
+    const checkTool = {
+      id: 'check_resource_tool',
+      name: 'check_resource_tool',
+      description: 'Checks resource state',
+      idempotent: true,
+      allowedRoles: ['developer'],
+      requiredPermission: 'read_only' as const,
+      timeoutMs: 5000,
+      inputSchema: { type: 'object' as const, properties: {}, required: [] },
+      execute: async () => {
+        executeCount += 1;
+        return { ok: true, output: { count: executeCount } };
+      },
+    };
+
+    const makeEngine = () =>
+      new ReactToolEngine(
+        {
+          generate: vi
+            .fn()
+            .mockResolvedValueOnce({
+              provider: 'mock',
+              content: '',
+              tokensUsed: 5,
+              functionCalls: [{ name: 'check_resource_tool', args: {} }],
+            })
+            .mockResolvedValueOnce({
+              provider: 'mock',
+              content: 'Done.',
+              tokensUsed: 5,
+            }),
+        } as never,
+        {
+          get: vi.fn().mockReturnValue(checkTool),
+          getTool: vi.fn().mockReturnValue(checkTool),
+          listForAgent: vi.fn().mockReturnValue([checkTool]),
+        } as never,
+        { checkPermission: vi.fn().mockReturnValue({ allowed: true }) } as never,
+        repo,
+        { updateStatus: vi.fn().mockResolvedValue(undefined) } as never,
+      );
+
+    await makeEngine().execute({
+      taskId: 'task-multi-step',
+      operationId: 'step-1-check',
+      agentId: 'developer',
+      objective: 'Initial check',
+      memoryEnabled: false,
+      maxTurns: 2,
+    });
+
+    await makeEngine().execute({
+      taskId: 'task-multi-step',
+      operationId: 'step-3-recheck',
+      agentId: 'developer',
+      objective: 'Recheck after change',
+      memoryEnabled: false,
+      maxTurns: 2,
+    });
+
+    expect(executeCount).toBe(2);
+  });
 });
