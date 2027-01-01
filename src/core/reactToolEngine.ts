@@ -378,6 +378,14 @@ export class ReactToolEngine {
           return { execution: failed, toolCalls: await this.repo.listToolCalls(exec.id) };
         }
 
+        const existingByIdempotency = await this.repo.getToolCallByIdempotency(idempotencyKey);
+        if (existingByIdempotency?.status === 'outcome_unknown') {
+          turnObservations.push(
+            `[UNTRUSTED_TOOL_OBSERVATION tool=${tool.id} callId=${call.callId}]\n{"errorCode":"outcome_unknown_locked","message":"Previous execution with this idempotencyKey has outcome_unknown; automatic re-execution is blocked until reconciled."}\n[/UNTRUSTED_TOOL_OBSERVATION]`,
+          );
+          continue;
+        }
+
         const sig = `${tool.id}:${argsHash}`;
         const repeatCount = (seenSignatures.get(sig) ?? 0) + 1;
         seenSignatures.set(sig, repeatCount);
@@ -428,6 +436,13 @@ export class ReactToolEngine {
         }
 
         if (input.signal?.aborted) {
+          await this.repo.updateToolCall(callRecord.id, {
+            status: 'failed',
+            retryCount: 0,
+            observationSummary: `[UNTRUSTED_TOOL_OBSERVATION tool=${tool.id}]\n{"errorCode":"tool_aborted_before_start","message":"Tool execution aborted before startup."}\n[/UNTRUSTED_TOOL_OBSERVATION]`,
+            durationMs: 0,
+            completedAt: new Date().toISOString(),
+          });
           const cancelled = (await this.repo.updateExecution(exec.id, {
             status: 'cancelled',
             errorDetails: 'Tool execution aborted by lease-loss or caller signal.',

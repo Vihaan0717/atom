@@ -1112,6 +1112,12 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
         })
         .mockResolvedValueOnce({
           provider: 'mock',
+          content: '',
+          tokensUsed: 5,
+          functionCalls: [{ name: 'ignoring_timeout_tool', args: {} }],
+        })
+        .mockResolvedValueOnce({
+          provider: 'mock',
           content: 'Done.',
           tokensUsed: 5,
         }),
@@ -1143,7 +1149,10 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
       updateExecution: vi.fn().mockResolvedValue({ ...execRecord, status: 'completed' }),
       recordToolCall: vi.fn().mockResolvedValue({ id: 'tc-no-overlap' }),
       updateToolCall,
-      getToolCallByIdempotency: vi.fn().mockResolvedValue(null),
+      getToolCallByIdempotency: vi
+        .fn()
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ id: 'tc-no-overlap', status: 'outcome_unknown' }),
       listToolCalls: vi.fn().mockResolvedValue([]),
     };
 
@@ -1164,7 +1173,7 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
       agentId: 'developer',
       objective: 'Run ignoring timeout tool',
       memoryEnabled: false,
-      maxTurns: 2,
+      maxTurns: 3,
     });
 
     expect(executeCount).toBe(1);
@@ -1195,14 +1204,11 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
     };
 
     const mockAi = {
-      generate: vi.fn().mockImplementation(async () => {
-        ac.abort();
-        return {
-          provider: 'mock',
-          content: '',
-          tokensUsed: 5,
-          functionCalls: [{ name: 'prestart_abort_tool', args: {} }],
-        };
+      generate: vi.fn().mockResolvedValue({
+        provider: 'mock',
+        content: '',
+        tokensUsed: 5,
+        functionCalls: [{ name: 'prestart_abort_tool', args: {} }],
       }),
     };
 
@@ -1225,12 +1231,16 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
       toolCallCount: 0,
       tokensUsed: 0,
     };
+    const updateToolCall = vi.fn().mockResolvedValue(undefined);
     const mockToolRepo = {
       createExecution: vi.fn().mockResolvedValue(execRecord),
       getExecution: vi.fn().mockResolvedValue(execRecord),
       updateExecution: vi.fn().mockResolvedValue({ ...execRecord, status: 'cancelled' }),
-      recordToolCall: vi.fn().mockResolvedValue({ id: 'tc-prestart' }),
-      updateToolCall: vi.fn().mockResolvedValue(undefined),
+      recordToolCall: vi.fn().mockImplementation(async () => {
+        ac.abort();
+        return { id: 'tc-prestart' };
+      }),
+      updateToolCall,
       getToolCallByIdempotency: vi.fn().mockResolvedValue(null),
       listToolCalls: vi.fn().mockResolvedValue([]),
     };
@@ -1257,5 +1267,9 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
 
     expect(executed).toBe(false);
     expect(res.execution.status).toBe('cancelled');
+    expect(updateToolCall).toHaveBeenCalledWith(
+      'tc-prestart',
+      expect.objectContaining({ status: 'failed' }),
+    );
   });
 });
