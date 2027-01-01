@@ -7,8 +7,7 @@ export type AgentId =
   | 'auditor'
   | 'automation'
   | 'memory'
-  | 'document'
-  | 'business_development';
+  | 'document';
 
 export type AuthorityTier = 'executive' | 'orchestrator' | 'specialist' | 'auditor';
 

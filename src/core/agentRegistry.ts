@@ -86,15 +86,6 @@ export const CORE_AGENTS: readonly AgentDefinition[] = [
     status: 'operational',
     capabilities: ['document-processing', 'scriptwriting', 'storyboard-generation'],
   },
-  {
-    id: 'business_development',
-    code: '10',
-    name: 'AEGIS Growth',
-    role: 'Growth & Client Acquisition',
-    authorityTier: 'specialist',
-    status: 'operational',
-    capabilities: ['niche-discovery', 'lead-qualification', 'sales-kb', 'voice-telecaller'],
-  },
 ] as const;
 
 export function getAllAgents(): readonly AgentDefinition[] {

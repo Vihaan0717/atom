@@ -2288,4 +2288,125 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
       vi.useRealTimers();
     }
   });
+
+  it('does not overlap renewToolCallLease() calls when a renewal takes longer than 20s', async () => {
+    vi.useFakeTimers();
+    try {
+      const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+      const { InMemoryToolExecutionRepository } = await import('../src/core/cap03Repositories');
+      const repo = new InMemoryToolExecutionRepository();
+      let renewalCalls = 0;
+
+      vi.spyOn(repo, 'renewToolCallLease').mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            renewalCalls += 1;
+            setTimeout(() => resolve(true), 25_000);
+          }),
+      );
+
+      const longTool = {
+        id: 'slow_renewal_tool',
+        name: 'slow_renewal_tool',
+        description: 'Completes after 50s',
+        idempotent: true,
+        requiresOwnerApproval: true,
+        allowedRoles: ['developer'],
+        requiredPermission: 'read_only' as const,
+        timeoutMs: 120_000,
+        inputSchema: { type: 'object' as const, properties: {}, required: [] },
+        execute: () =>
+          new Promise<{ ok: true; output: Record<string, unknown> }>((resolve) => {
+            setTimeout(() => resolve({ ok: true, output: { ok: true } }), 50_000);
+          }),
+      };
+
+      const engine = new ReactToolEngine(
+        {
+          generate: vi
+            .fn()
+            .mockResolvedValueOnce({
+              provider: 'mock',
+              content: '',
+              tokensUsed: 5,
+              functionCalls: [{ name: 'slow_renewal_tool', args: {} }],
+            })
+            .mockResolvedValueOnce({
+              provider: 'mock',
+              content: 'Done.',
+              tokensUsed: 5,
+            }),
+        } as never,
+        {
+          get: () => longTool,
+          getTool: () => longTool,
+          listForAgent: () => [longTool],
+        } as never,
+        { checkPermission: vi.fn().mockReturnValue({ allowed: true }) } as never,
+        repo,
+        { updateStatus: vi.fn().mockResolvedValue(undefined) } as never,
+      );
+
+      const first = await engine.execute({
+        taskId: 'task-slow-hb',
+        operationId: 'op-slow-hb',
+        agentId: 'developer',
+        objective: 'Test sequential heartbeat',
+        memoryEnabled: false,
+        maxTurns: 2,
+      });
+
+      const resumePromise = engine.resumeAfterApproval(
+        first.pendingApproval!.id,
+        'approved',
+        'owner@example.com',
+      );
+      await vi.advanceTimersByTimeAsync(41_000);
+      expect(renewalCalls).toBe(1);
+      await vi.advanceTimersByTimeAsync(15_000);
+      const res = await resumePromise;
+      expect(res.execution.status).toBe('completed');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('prevents a late tool result from overwriting outcome_unknown after ownership is lost', async () => {
+    const { InMemoryToolExecutionRepository } = await import('../src/core/cap03Repositories');
+    const repo = new InMemoryToolExecutionRepository();
+    const now = new Date().toISOString();
+
+    await repo.recordToolCall({
+      id: 'tc-late-1',
+      executionId: 'exec-late-1',
+      turnNumber: 1,
+      callId: 'call-late-1',
+      toolId: 'late_tool',
+      argsHash: 'hash-late-1',
+      idempotencyKey: 'idem-late-1',
+      policyDecision: 'AWAITING_APPROVAL',
+      policyReason: 'ok',
+      status: 'awaiting_approval',
+      retryCount: 0,
+      durationMs: 0,
+      createdAt: now,
+    });
+
+    expect(await repo.claimToolCallForExecution('tc-late-1', 'owner-late', 10)).toBe(true);
+    expect(await repo.markToolCallExecuting('tc-late-1', 'owner-late')).toBe(true);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(await repo.reconcileExpiredExecutingToolCall('tc-late-1')).toBe(true);
+
+    // Late completion from owner-late must be rejected
+    expect(
+      await repo.completeToolCallIfOwner('tc-late-1', 'owner-late', {
+        observationSummary: 'late-result',
+        durationMs: 30,
+        retryCount: 0,
+      }),
+    ).toBe(false);
+
+    const calls = await repo.listToolCalls('exec-late-1');
+    expect(calls[0]?.status).toBe('outcome_unknown');
+  });
 });

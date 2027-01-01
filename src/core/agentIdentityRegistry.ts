@@ -112,17 +112,6 @@ const INITIAL_PROFILES: AgentIdentityProfile[] = [
     version: 1,
     approvalStatus: 'approved',
   },
-  {
-    agentId: 'business_development',
-    displayName: 'AEGIS Growth',
-    mission: 'Ethical client acquisition, niche discovery, and lead qualification.',
-    personality: 'Consultative, commercially aware, and customer-focused.',
-    communicationStyle: 'Value-focused discovery and requirement capture.',
-    primaryPerspective: 'Business needs, market fit, and qualified opportunities.',
-    researchInterests: ['Business niches', 'Customer acquisition'],
-    version: 1,
-    approvalStatus: 'approved',
-  },
 ];
 
 export class AgentIdentityRegistry {

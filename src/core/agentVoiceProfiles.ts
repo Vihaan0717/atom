@@ -198,23 +198,6 @@ const AGENT_VOICE_PROFILES: Record<AgentId, AgentVoiceProfile> = {
     personality: 'Articulate, creative, audience-aware, and attentive to rhythm, structure, and voice.',
     signatureStyle: 'Expressive, well-paced storytelling cadence.',
   },
-  business_development: {
-    agentId: 'business_development',
-    displayName: 'AEGIS Growth',
-    gender: 'male',
-    tone: 'persuasive-energetic',
-    pitch: 1.01,
-    rate: 1.07,
-    ttsSpeakerHint: 'simran_en_customer',
-    speakersByLanguage: {
-      'en-IN': 'simran_en_customer',
-      'hi-IN': 'shubh_hi_customer',
-      'te-IN': 'simran_en_customer',
-    },
-    pov: 'I look for genuine value alignment, client needs, and clear next steps that build trust.',
-    personality: 'Upbeat, persuasive, consultative, and respectful of the listener’s time.',
-    signatureStyle: 'Energetic, engaging, conversational cadence.',
-  },
 };
 
 export function getAgentVoiceProfile(agentId: AgentId): AgentVoiceProfile {

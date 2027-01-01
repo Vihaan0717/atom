@@ -35,11 +35,11 @@ import { handleRequest } from '../src/worker/index';
 describe('AEGIS 3.0 Phase 1 & 2', () => {
   it('registers all 10 permanent logical agents including JARVIS and AEGIS Growth', () => {
     const agents = getAllAgents();
-    expect(agents).toHaveLength(10);
+    expect(agents).toHaveLength(9);
     expect(getAgentById('jarvis')?.name).toBe('JARVIS');
     expect(getAgentById('commander')?.code).toBe('02');
     expect(getAgentById('document')?.code).toBe('09');
-    expect(getAgentById('business_development')?.code).toBe('10');
+    expect(getAgentById('document')?.code).toBe('09');
   });
 
   it('registers core skills and tools', () => {
@@ -832,7 +832,7 @@ describe('AEGIS 3.0 Phase 1 & 2', () => {
     });
 
     // Growth Agent cannot self-approve
-    expect(() => research.independentAuditorReview(opp.id, 'business_development')).toThrow(/forbids/i);
+    expect(() => research.independentAuditorReview(opp.id, 'analyst')).toThrow(/forbids/i);
 
     // Independent Auditor issues verdict with auditRunId
     const audit = research.independentAuditorReview(opp.id, 'auditor');
@@ -867,7 +867,7 @@ describe('AEGIS 3.0 Phase 1 & 2', () => {
 
   it('Phase 9.0: Agent identities, per-agent memory isolation, bounded debate & mistake memory', () => {
     const identities = new AgentIdentityRegistry();
-    expect(identities.listActive()).toHaveLength(10);
+    expect(identities.listActive()).toHaveLength(9);
     const v2 = identities.proposeUpdate('research', { personality: 'Hyper-rigorous' });
     expect(v2.version).toBe(2);
     expect(v2.approvalStatus).toBe('pending');
@@ -1247,7 +1247,7 @@ describe('AEGIS 3.0 Phase 1 & 2', () => {
     });
 
     const agentsRes = await client.get<{ agents: Array<{ id: string }> }>('/api/agents');
-    expect(agentsRes.agents).toHaveLength(10);
+    expect(agentsRes.agents).toHaveLength(9);
 
     const cmdRes = await client.post<{ delegatedTo: string; task: { id: string; status: string } }>(
       '/api/jarvis/command',
@@ -1277,7 +1277,7 @@ describe('AEGIS 3.0 Phase 1 & 2', () => {
         headers: { 'Content-Type': 'application/json', 'x-aegis-dev-user': 'local-owner' },
         body: JSON.stringify({
           prompt: 'GreenSprout concept brief and technical spec',
-          targetAgents: ['document', 'developer', 'analyst', 'business_development'],
+          targetAgents: ['document', 'developer', 'analyst', 'analyst'],
         }),
       }),
     );
@@ -1293,7 +1293,7 @@ describe('AEGIS 3.0 Phase 1 & 2', () => {
     expect(runs.some((r) => r.agentId === 'document' && r.status === 'completed')).toBe(true);
     expect(runs.some((r) => r.agentId === 'developer' && r.status === 'completed')).toBe(true);
     expect(runs.some((r) => r.agentId === 'analyst' && r.status === 'completed')).toBe(true);
-    expect(runs.some((r) => r.agentId === 'business_development' && r.status === 'completed')).toBe(true);
+    expect(runs.some((r) => r.agentId === 'analyst' && r.status === 'completed')).toBe(true);
     expect(runs.some((r) => r.agentId === 'auditor' && r.status === 'completed')).toBe(true);
 
     // Automation fixture job execution

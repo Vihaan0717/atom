@@ -20,12 +20,11 @@ const AGENT_PERMISSIONS: Record<AgentId, Set<string>> = {
   commander: new Set(['tasks:read', 'tasks:write', 'agents:read', 'agents:delegate', 'places:read']),
   research: new Set(['research:read', 'tasks:read', 'places:read']),
   developer: new Set(['code:read', 'code:write_sandbox', 'tasks:read']),
-  analyst: new Set(['finance:read_isolated', 'calendar:read', 'tasks:read']),
+  analyst: new Set(['finance:read_isolated', 'calendar:read', 'tasks:read', 'sales:read', 'sales:write', 'sales:simulate_call']),
   auditor: new Set(['audit:read', 'audit:write', 'tasks:read', 'agents:read']),
   automation: new Set(['usage:read', 'tasks:pause', 'tasks:read']),
   memory: new Set(['memory:read', 'memory:write']),
   document: new Set(['media:read', 'media:write_remote']),
-  business_development: new Set(['sales:read', 'sales:write', 'sales:simulate_call']),
 };
 
 export interface PermissionCheckResult {

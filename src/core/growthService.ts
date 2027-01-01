@@ -77,7 +77,7 @@ export class GrowthService {
     leadScore: number;
     hasExplicitInterest?: boolean;
   }): ProspectRecord {
-    const perm = this.gateway.checkPermission('business_development', 'sales:write', 'prospect.add');
+    const perm = this.gateway.checkPermission('analyst', 'sales:write', 'prospect.add');
     if (!perm.allowed) throw new Error(perm.reason);
 
     const identifier = (input.publicEmail ?? input.publicPhone ?? input.businessName).toLowerCase();
@@ -126,7 +126,7 @@ export class GrowthService {
   answerQuestion(question: string): { answer: string; status: 'APPROVED' | 'UNANSWERED' | 'PRICING_BLOCKED' } {
     if (/price|cost|quote|discount|how much|budget|fee/i.test(question)) {
       // Enforce immutable pricing_authority = OWNER_ONLY
-      this.gateway.checkPermission('business_development', 'pricing:quote', 'sales.answer');
+      this.gateway.checkPermission('analyst', 'pricing:quote', 'sales.answer');
       return { answer: PRICING_DEFLECTION_RESPONSE, status: 'PRICING_BLOCKED' };
     }
 
@@ -147,7 +147,7 @@ export class GrowthService {
   }
 
   simulateCall(prospectId: string): SimulatedCallResult {
-    const perm = this.gateway.checkPermission('business_development', 'sales:simulate_call', prospectId);
+    const perm = this.gateway.checkPermission('analyst', 'sales:simulate_call', prospectId);
     if (!perm.allowed) throw new Error(perm.reason);
 
     const prospect = this.prospects.find((p) => p.id === prospectId);
@@ -175,7 +175,7 @@ export class GrowthService {
   }
 
   deleteProspect(id: string): boolean {
-    const perm = this.gateway.checkPermission('business_development', 'sales:write', `prospect.delete.${id}`);
+    const perm = this.gateway.checkPermission('analyst', 'sales:write', `prospect.delete.${id}`);
     if (!perm.allowed) throw new Error(perm.reason);
     const before = this.prospects.length;
     this.prospects = this.prospects.filter((p) => p.id !== id);

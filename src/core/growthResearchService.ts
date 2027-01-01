@@ -130,7 +130,7 @@ export class GrowthResearchService {
     region?: string;
     sampleSize?: number;
   }): NicheOpportunityReport {
-    const perm = this.gateway.checkPermission('business_development', 'sales:write', `niche.${input.niche}`);
+    const perm = this.gateway.checkPermission('analyst', 'sales:write', `niche.${input.niche}`);
     if (!perm.allowed) throw new Error(perm.reason);
 
     const region = input.region ?? 'Hyderabad, Telangana, India';
@@ -273,7 +273,7 @@ export class GrowthResearchService {
 
   independentAuditorReview(
     opportunityId: string,
-    callingAgent: 'auditor' | 'business_development',
+    callingAgent: 'auditor' | 'analyst',
   ): { auditRunId: string; auditorAgentId: 'auditor'; verdict: AuditorVerdict } {
     if (callingAgent !== 'auditor') {
       throw new Error(`Security policy forbids '${callingAgent}' from self-approving opportunity assessments.`);
