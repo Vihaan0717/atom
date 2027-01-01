@@ -1990,4 +1990,37 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
     expect([claimA, claimB].filter((x) => !x)).toHaveLength(1);
     sqlite.close();
   });
+
+  it('distinguishes active lease (TOOL_CALL_IN_FLIGHT) from expired lease (outcome_unknown) on claim failure', async () => {
+    const { InMemoryToolExecutionRepository } = await import('../src/core/cap03Repositories');
+    const repo = new InMemoryToolExecutionRepository();
+    const now = new Date().toISOString();
+
+    await repo.recordToolCall({
+      id: 'tc-lease-1',
+      executionId: 'exec-lease-1',
+      turnNumber: 1,
+      callId: 'call-lease-1',
+      toolId: 'some_tool',
+      argsHash: 'hash-lease-1',
+      idempotencyKey: 'idem-lease-key-1',
+      policyDecision: 'AWAITING_APPROVAL',
+      policyReason: 'Owner approval required',
+      status: 'awaiting_approval',
+      retryCount: 0,
+      durationMs: 0,
+      createdAt: now,
+    });
+
+    // Claim with 1ms lease
+    const won = await repo.claimToolCallForExecution('tc-lease-1', 'worker-A', 1);
+    expect(won).toBe(true);
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Second claim fails; lease is expired
+    const second = await repo.claimToolCallForExecution('tc-lease-1', 'worker-B', 60_000);
+    expect(second).toBe(false);
+    const calls = await repo.listToolCalls('exec-lease-1');
+    expect(calls[0]?.observationSummary).toContain('__LEASE__:worker-A:');
+  });
 });

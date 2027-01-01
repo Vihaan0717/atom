@@ -152,11 +152,25 @@ export class ReactToolEngine {
       return { execution: blocked, toolCalls: await this.repo.listToolCalls(exec.id) };
     }
 
-    const claimed = await this.repo.claimToolCallForExecution(existingApproval.toolCallId);
+    const claimOwner = `exec-${crypto.randomUUID()}`;
+    const claimed = await this.repo.claimToolCallForExecution(existingApproval.toolCallId, claimOwner, 60_000);
     if (!claimed) {
       const latestCalls = await this.repo.listToolCalls(exec.id);
       const latestCall = latestCalls.find((c) => c.id === existingApproval.toolCallId);
       if (latestCall?.status === 'pending') {
+        const obs = latestCall.observationSummary ?? '';
+        const leaseMatch = obs.match(/^__LEASE__:([^:]+):(.+)$/);
+        const leaseExpired = leaseMatch ? Date.parse(leaseMatch[2]!) <= Date.now() : false;
+        if (leaseExpired) {
+          await this.repo.updateToolCall(existingApproval.toolCallId, {
+            status: 'outcome_unknown',
+            observationSummary: `Execution lease expired (owner=${leaseMatch?.[1] ?? 'unknown'}); marked outcome_unknown.`,
+            completedAt: new Date().toISOString(),
+          });
+          throw new Error(
+            `OUTCOME_UNKNOWN_LOCKED: Approved tool call '${existingApproval.toolCallId}' lease expired and was marked outcome_unknown.`,
+          );
+        }
         throw new Error(
           `TOOL_CALL_IN_FLIGHT: Approved tool call '${existingApproval.toolCallId}' is currently in flight.`,
         );

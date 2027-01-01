@@ -74,7 +74,7 @@ export interface ToolExecutionRepository {
   getToolCallByIdempotency(idempotencyKey: string): Promise<ToolCallRecord | null>;
   updateToolCall(id: string, patch: Partial<ToolCallRecord>): Promise<void>;
   listToolCalls(executionId: string): Promise<ToolCallRecord[]>;
-  claimToolCallForExecution(id: string): Promise<boolean>;
+  claimToolCallForExecution(id: string, ownerId?: string, leaseMs?: number): Promise<boolean>;
   createApproval(approval: ToolApprovalRecord): Promise<ToolApprovalRecord>;
   getApproval(id: string): Promise<ToolApprovalRecord | null>;
   listPendingApprovals(): Promise<ToolApprovalRecord[]>;
@@ -249,10 +249,11 @@ export class D1ToolExecutionRepository implements ToolExecutionRepository {
     return (results ?? []).map(rowToToolCall);
   }
 
-  async claimToolCallForExecution(id: string): Promise<boolean> {
+  async claimToolCallForExecution(id: string, ownerId = 'worker', leaseMs = 60_000): Promise<boolean> {
+    const leaseTag = `__LEASE__:${ownerId}:${new Date(Date.now() + leaseMs).toISOString()}`;
     const res = await this.db
-      .prepare(`UPDATE tool_calls SET status = 'pending' WHERE id = ? AND status = 'awaiting_approval'`)
-      .bind(id)
+      .prepare(`UPDATE tool_calls SET status = 'pending', observation_summary = ? WHERE id = ? AND status = 'awaiting_approval'`)
+      .bind(leaseTag, id)
       .run();
     return (res.meta?.changes ?? 0) === 1;
   }
@@ -399,10 +400,11 @@ export class InMemoryToolExecutionRepository implements ToolExecutionRepository 
   async listToolCalls(executionId: string): Promise<ToolCallRecord[]> {
     return Array.from(this.calls.values()).filter((c) => c.executionId === executionId);
   }
-  async claimToolCallForExecution(id: string): Promise<boolean> {
+  async claimToolCallForExecution(id: string, ownerId = 'worker', leaseMs = 60_000): Promise<boolean> {
     const cur = this.calls.get(id);
     if (!cur || cur.status !== 'awaiting_approval') return false;
-    this.calls.set(id, { ...cur, status: 'pending' });
+    const leaseTag = `__LEASE__:${ownerId}:${new Date(Date.now() + leaseMs).toISOString()}`;
+    this.calls.set(id, { ...cur, status: 'pending', observationSummary: leaseTag });
     return true;
   }
   async createApproval(approval: ToolApprovalRecord): Promise<ToolApprovalRecord> {
