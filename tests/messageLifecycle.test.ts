@@ -1312,4 +1312,177 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
       }),
     ).rejects.toThrow('OUTCOME_UNKNOWN_LOCKED');
   });
+
+  it('atomically allows only one concurrent recordToolCall() in InMemoryToolExecutionRepository', async () => {
+    const { InMemoryToolExecutionRepository } = await import('../src/core/cap03Repositories');
+    const repo = new InMemoryToolExecutionRepository();
+    const now = new Date().toISOString();
+
+    const makeCall = (id: string) => ({
+      id,
+      executionId: 'exec-race',
+      turnNumber: 1,
+      callId: id,
+      toolId: 'some_tool',
+      argsHash: 'hash-race',
+      idempotencyKey: 'idem-race-key',
+      policyDecision: 'ALLOW' as const,
+      policyReason: 'ok',
+      status: 'pending' as const,
+      retryCount: 0,
+      durationMs: 0,
+      createdAt: now,
+    });
+
+    const results = await Promise.allSettled([
+      repo.recordToolCall(makeCall('tc-race-1')),
+      repo.recordToolCall(makeCall('tc-race-2')),
+    ]);
+
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected') as PromiseRejectedResult[];
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(String(rejected[0]?.reason)).toContain('TOOL_CALL_IN_FLIGHT');
+  });
+
+  it('atomically allows only one concurrent recordToolCall() in D1ToolExecutionRepository on SQLite', async () => {
+    const { D1ToolExecutionRepository } = await import('../src/core/cap03Repositories');
+    const { DatabaseSync } = await import('node:sqlite');
+    const sqlite = new DatabaseSync(':memory:');
+    sqlite.exec(`
+      CREATE TABLE tool_calls (
+        id TEXT PRIMARY KEY,
+        execution_id TEXT NOT NULL,
+        turn_number INTEGER NOT NULL,
+        call_id TEXT NOT NULL,
+        tool_id TEXT NOT NULL,
+        args_hash TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        policy_decision TEXT NOT NULL,
+        policy_reason TEXT NOT NULL,
+        status TEXT NOT NULL,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        observation_summary TEXT,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        completed_at TEXT
+      );
+    `);
+
+    const makeD1 = () => ({
+      prepare: (sql: string) => ({
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        bind: (...args: any[]) => ({
+          run: async () => {
+            const info = sqlite.prepare(sql).run(...args);
+            return { meta: { changes: info.changes } };
+          },
+          first: async <T = unknown>() => (sqlite.prepare(sql).get(...args) as T | undefined) ?? null,
+          all: async <T = unknown>() => ({ results: sqlite.prepare(sql).all(...args) as T[] }),
+        }),
+      }),
+    });
+
+    const repoA = new D1ToolExecutionRepository(makeD1() as never);
+    const repoB = new D1ToolExecutionRepository(makeD1() as never);
+    const now = new Date().toISOString();
+
+    const makeCall = (id: string) => ({
+      id,
+      executionId: 'exec-d1-race',
+      turnNumber: 1,
+      callId: id,
+      toolId: 'some_tool',
+      argsHash: 'hash-d1',
+      idempotencyKey: 'idem-d1-race-key',
+      policyDecision: 'ALLOW' as const,
+      policyReason: 'ok',
+      status: 'pending' as const,
+      retryCount: 0,
+      durationMs: 0,
+      createdAt: now,
+    });
+
+    const results = await Promise.allSettled([
+      repoA.recordToolCall(makeCall('tc-d1-1')),
+      repoB.recordToolCall(makeCall('tc-d1-2')),
+    ]);
+
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected') as PromiseRejectedResult[];
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(String(rejected[0]?.reason)).toContain('TOOL_CALL_IN_FLIGHT');
+    sqlite.close();
+  });
+
+  it('blocks cross-turn re-execution end-to-end with real InMemoryToolExecutionRepository after TOOL_TIMEOUT', async () => {
+    const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+    const { InMemoryToolExecutionRepository } = await import('../src/core/cap03Repositories');
+    const repo = new InMemoryToolExecutionRepository();
+    let executeCount = 0;
+
+    const slowTool = {
+      id: 'e2e_timeout_tool',
+      name: 'e2e_timeout_tool',
+      description: 'Times out without settling',
+      idempotent: true,
+      allowedRoles: ['developer'],
+      requiredPermission: 'read_only' as const,
+      timeoutMs: 20,
+      inputSchema: { type: 'object' as const, properties: {}, required: [] },
+      execute: () => {
+        executeCount += 1;
+        return new Promise<never>(() => {});
+      },
+    };
+
+    const mockAi = {
+      generate: vi
+        .fn()
+        .mockResolvedValueOnce({
+          provider: 'mock',
+          content: '',
+          tokensUsed: 5,
+          functionCalls: [{ name: 'e2e_timeout_tool', args: {} }],
+        })
+        .mockResolvedValueOnce({
+          provider: 'mock',
+          content: '',
+          tokensUsed: 5,
+          functionCalls: [{ name: 'e2e_timeout_tool', args: {} }],
+        })
+        .mockResolvedValueOnce({
+          provider: 'mock',
+          content: 'Done.',
+          tokensUsed: 5,
+        }),
+    };
+
+    const engine = new ReactToolEngine(
+      mockAi as never,
+      {
+        get: vi.fn().mockReturnValue(slowTool),
+        getTool: vi.fn().mockReturnValue(slowTool),
+        listForAgent: vi.fn().mockReturnValue([slowTool]),
+      } as never,
+      { checkPermission: vi.fn().mockReturnValue({ allowed: true }) } as never,
+      repo,
+      { updateStatus: vi.fn().mockResolvedValue(undefined) } as never,
+    );
+
+    const res = await engine.execute({
+      taskId: 'task-e2e-lock',
+      agentId: 'developer',
+      objective: 'Run e2e timeout lock',
+      memoryEnabled: false,
+      maxTurns: 3,
+    });
+
+    expect(executeCount).toBe(1);
+    expect(res.execution.status).toBe('completed');
+    expect(res.toolCalls).toHaveLength(1);
+    expect(res.toolCalls[0]?.status).toBe('outcome_unknown');
+  });
 });

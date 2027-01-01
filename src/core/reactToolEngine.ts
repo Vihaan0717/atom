@@ -379,7 +379,10 @@ export class ReactToolEngine {
         }
 
         const existingByIdempotency = await this.repo.getToolCallByIdempotency(idempotencyKey);
-        if (existingByIdempotency?.status === 'outcome_unknown') {
+        const existingOutcomeUnknownInExec = (await this.repo.listToolCalls(exec.id)).some(
+          (c) => c.toolId === tool.id && c.argsHash === argsHash && c.status === 'outcome_unknown',
+        );
+        if (existingByIdempotency?.status === 'outcome_unknown' || existingOutcomeUnknownInExec) {
           turnObservations.push(
             `[UNTRUSTED_TOOL_OBSERVATION tool=${tool.id} callId=${call.callId}]\n{"errorCode":"outcome_unknown_locked","message":"Previous execution with this idempotencyKey has outcome_unknown; automatic re-execution is blocked until reconciled."}\n[/UNTRUSTED_TOOL_OBSERVATION]`,
           );

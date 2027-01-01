@@ -162,13 +162,7 @@ export class D1ToolExecutionRepository implements ToolExecutionRepository {
   }
 
   async recordToolCall(call: ToolCallRecord): Promise<ToolCallRecord> {
-    const existing = await this.getToolCallByIdempotency(call.idempotencyKey);
-    if (existing?.status === 'outcome_unknown') {
-      throw new Error(
-        `OUTCOME_UNKNOWN_LOCKED: Tool call '${call.idempotencyKey}' has outcome_unknown and cannot be re-executed without explicit reconciliation.`,
-      );
-    }
-    await this.db
+    const res = await this.db
       .prepare(
         `INSERT INTO tool_calls (
           id, execution_id, turn_number, call_id, tool_id, args_hash, idempotency_key,
@@ -195,7 +189,23 @@ export class D1ToolExecutionRepository implements ToolExecutionRepository {
         call.completedAt ?? null,
       )
       .run();
-    return (await this.getToolCallByIdempotency(call.idempotencyKey)) ?? call;
+
+    if ((res.meta?.changes ?? 0) === 0) {
+      const existing = await this.getToolCallByIdempotency(call.idempotencyKey);
+      if (existing?.status === 'outcome_unknown') {
+        throw new Error(
+          `OUTCOME_UNKNOWN_LOCKED: Tool call '${call.idempotencyKey}' has outcome_unknown and cannot be re-executed without explicit reconciliation.`,
+        );
+      }
+      if (existing?.status === 'pending') {
+        throw new Error(
+          `TOOL_CALL_IN_FLIGHT: Tool call '${call.idempotencyKey}' is already pending execution.`,
+        );
+      }
+      if (existing) return existing;
+    }
+
+    return { ...call };
   }
 
   async getToolCallByIdempotency(idempotencyKey: string): Promise<ToolCallRecord | null> {
@@ -348,13 +358,21 @@ export class InMemoryToolExecutionRepository implements ToolExecutionRepository 
     return { ...next };
   }
   async recordToolCall(call: ToolCallRecord): Promise<ToolCallRecord> {
-    const existing = await this.getToolCallByIdempotency(call.idempotencyKey);
-    if (existing?.status === 'outcome_unknown') {
-      throw new Error(
-        `OUTCOME_UNKNOWN_LOCKED: Tool call '${call.idempotencyKey}' has outcome_unknown and cannot be re-executed without explicit reconciliation.`,
-      );
+    for (const c of this.calls.values()) {
+      if (c.idempotencyKey === call.idempotencyKey) {
+        if (c.status === 'outcome_unknown') {
+          throw new Error(
+            `OUTCOME_UNKNOWN_LOCKED: Tool call '${call.idempotencyKey}' has outcome_unknown and cannot be re-executed without explicit reconciliation.`,
+          );
+        }
+        if (c.status === 'pending') {
+          throw new Error(
+            `TOOL_CALL_IN_FLIGHT: Tool call '${call.idempotencyKey}' is already pending execution.`,
+          );
+        }
+        return { ...c };
+      }
     }
-    if (existing) return existing;
     this.calls.set(call.id, { ...call });
     return { ...call };
   }
