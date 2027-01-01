@@ -16,6 +16,7 @@ import m0004 from '../migrations/0004_phase5_swarm.sql?raw';
 import m0005 from '../migrations/0005_phase8_growth.sql?raw';
 import m0006 from '../migrations/0006_cap02_skills_quota.sql?raw';
 import m0007 from '../migrations/0007_cap03_tool_execution.sql?raw';
+import m0017 from '../migrations/0017_fenced_tool_call_ownership.sql?raw';
 
 function createSqliteD1(): { db: D1Database; raw: DatabaseSync } {
   const raw = new DatabaseSync(':memory:');
@@ -67,7 +68,7 @@ function createSqliteD1(): { db: D1Database; raw: DatabaseSync } {
     },
   } as unknown as D1Database;
 
-  for (const sql of [m0001, m0002, m0003, m0004, m0005, m0006, m0007]) raw.exec(sql);
+  for (const sql of [m0001, m0002, m0003, m0004, m0005, m0006, m0007, m0017]) raw.exec(sql);
   return { db, raw };
 }
 

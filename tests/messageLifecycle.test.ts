@@ -1366,7 +1366,11 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
         observation_summary TEXT,
         duration_ms INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
-        completed_at TEXT
+        completed_at TEXT,
+        claim_owner TEXT,
+        claimed_at TEXT,
+        lease_expires_at TEXT,
+        execution_started_at TEXT
       );
     `);
 
@@ -1944,7 +1948,11 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
         observation_summary TEXT,
         duration_ms INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
-        completed_at TEXT
+        completed_at TEXT,
+        claim_owner TEXT,
+        claimed_at TEXT,
+        lease_expires_at TEXT,
+        execution_started_at TEXT
       );
     `);
 
@@ -2017,10 +2025,133 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
     expect(won).toBe(true);
     await new Promise((r) => setTimeout(r, 15));
 
-    // Second claim fails; lease is expired
+    // Second claim succeeds because the expired claim never started executing
     const second = await repo.claimToolCallForExecution('tc-lease-1', 'worker-B', 60_000);
-    expect(second).toBe(false);
+    expect(second).toBe(true);
     const calls = await repo.listToolCalls('exec-lease-1');
-    expect(calls[0]?.observationSummary).toContain('__LEASE__:worker-A:');
+    expect(calls[0]?.claimOwner).toBe('worker-B');
+  });
+
+  it('enforces fenced ownership, lease renewal, stale-owner rejection, and crash recovery across two D1ToolExecutionRepository instances', async () => {
+    const { D1ToolExecutionRepository } = await import('../src/core/cap03Repositories');
+    const { DatabaseSync } = await import('node:sqlite');
+    const sqlite = new DatabaseSync(':memory:');
+    sqlite.exec(`
+      CREATE TABLE tool_calls (
+        id TEXT PRIMARY KEY,
+        execution_id TEXT NOT NULL,
+        turn_number INTEGER NOT NULL,
+        call_id TEXT NOT NULL,
+        tool_id TEXT NOT NULL,
+        args_hash TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        policy_decision TEXT NOT NULL,
+        policy_reason TEXT NOT NULL,
+        status TEXT NOT NULL,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        observation_summary TEXT,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        completed_at TEXT,
+        claim_owner TEXT,
+        claimed_at TEXT,
+        lease_expires_at TEXT,
+        execution_started_at TEXT
+      );
+    `);
+
+    const makeD1 = () => ({
+      prepare: (sql: string) => ({
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        bind: (...args: any[]) => ({
+          run: async () => {
+            const info = sqlite.prepare(sql).run(...args);
+            return { meta: { changes: info.changes } };
+          },
+          first: async <T = unknown>() => (sqlite.prepare(sql).get(...args) as T | undefined) ?? null,
+          all: async <T = unknown>() => ({ results: sqlite.prepare(sql).all(...args) as T[] }),
+        }),
+      }),
+    });
+
+    const repoA = new D1ToolExecutionRepository(makeD1() as never);
+    const repoB = new D1ToolExecutionRepository(makeD1() as never);
+    const now = new Date().toISOString();
+
+    // 1. Expired claim before execution starts can be safely reclaimed by repoB
+    await repoA.recordToolCall({
+      id: 'tc-fence-1',
+      executionId: 'exec-fence-1',
+      turnNumber: 1,
+      callId: 'call-fence-1',
+      toolId: 'some_tool',
+      argsHash: 'hash-fence-1',
+      idempotencyKey: 'idem-fence-1',
+      policyDecision: 'AWAITING_APPROVAL',
+      policyReason: 'ok',
+      status: 'awaiting_approval',
+      retryCount: 0,
+      durationMs: 0,
+      createdAt: now,
+    });
+
+    expect(await repoA.claimToolCallForExecution('tc-fence-1', 'owner-A', 1)).toBe(true);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(await repoB.claimToolCallForExecution('tc-fence-1', 'owner-B', 60_000)).toBe(true);
+
+    // 2. Stale owner-A cannot mark executing, complete, or fail after owner-B reclaimed
+    expect(await repoA.markToolCallExecuting('tc-fence-1', 'owner-A')).toBe(false);
+    expect(
+      await repoA.completeToolCallIfOwner('tc-fence-1', 'owner-A', {
+        observationSummary: 'stale',
+        durationMs: 10,
+        retryCount: 0,
+      }),
+    ).toBe(false);
+
+    // 3. Live owner-B can mark executing, renew lease, and complete
+    expect(await repoB.markToolCallExecuting('tc-fence-1', 'owner-B')).toBe(true);
+    expect(await repoB.renewToolCallLease('tc-fence-1', 'owner-B', 60_000)).toBe(true);
+    expect(
+      await repoB.completeToolCallIfOwner('tc-fence-1', 'owner-B', {
+        observationSummary: 'done',
+        durationMs: 25,
+        retryCount: 0,
+      }),
+    ).toBe(true);
+
+    // 4. Completed call cannot be overwritten by delayed failure
+    expect(
+      await repoB.failToolCallIfOwner('tc-fence-1', 'owner-B', {
+        observationSummary: 'late-fail',
+        durationMs: 30,
+        retryCount: 0,
+      }),
+    ).toBe(false);
+
+    // 5. Expired executing call becomes outcome_unknown on reconciliation
+    await repoA.recordToolCall({
+      id: 'tc-fence-2',
+      executionId: 'exec-fence-2',
+      turnNumber: 1,
+      callId: 'call-fence-2',
+      toolId: 'some_tool',
+      argsHash: 'hash-fence-2',
+      idempotencyKey: 'idem-fence-2',
+      policyDecision: 'AWAITING_APPROVAL',
+      policyReason: 'ok',
+      status: 'awaiting_approval',
+      retryCount: 0,
+      durationMs: 0,
+      createdAt: now,
+    });
+    expect(await repoA.claimToolCallForExecution('tc-fence-2', 'owner-A2', 1)).toBe(true);
+    expect(await repoA.markToolCallExecuting('tc-fence-2', 'owner-A2')).toBe(true);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(await repoB.reconcileExpiredExecutingToolCall('tc-fence-2')).toBe(true);
+
+    const calls2 = await repoB.listToolCalls('exec-fence-2');
+    expect(calls2[0]?.status).toBe('outcome_unknown');
+    sqlite.close();
   });
 });

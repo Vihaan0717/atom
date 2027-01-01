@@ -13,6 +13,8 @@ export type ExecutionTerminalOrActiveStatus =
 export type ToolCallStatus =
   | 'pending'
   | 'awaiting_approval'
+  | 'claimed'
+  | 'executing'
   | 'completed'
   | 'failed'
   | 'denied'
@@ -50,6 +52,10 @@ export interface ToolCallRecord {
   durationMs: number;
   createdAt: string;
   completedAt?: string | null;
+  claimOwner?: string | null;
+  claimedAt?: string | null;
+  leaseExpiresAt?: string | null;
+  executionStartedAt?: string | null;
 }
 
 export interface ToolApprovalRecord {
@@ -75,6 +81,25 @@ export interface ToolExecutionRepository {
   updateToolCall(id: string, patch: Partial<ToolCallRecord>): Promise<void>;
   listToolCalls(executionId: string): Promise<ToolCallRecord[]>;
   claimToolCallForExecution(id: string, ownerId?: string, leaseMs?: number): Promise<boolean>;
+  markToolCallExecuting(id: string, ownerId: string): Promise<boolean>;
+  renewToolCallLease(id: string, ownerId: string, leaseMs?: number): Promise<boolean>;
+  completeToolCallIfOwner(
+    id: string,
+    ownerId: string,
+    patch: { observationSummary: string; durationMs: number; retryCount: number },
+  ): Promise<boolean>;
+  failToolCallIfOwner(
+    id: string,
+    ownerId: string,
+    patch: { observationSummary: string; durationMs: number; retryCount: number },
+  ): Promise<boolean>;
+  markOutcomeUnknownIfOwner(
+    id: string,
+    ownerId: string,
+    observationSummary: string,
+    durationMs?: number,
+  ): Promise<boolean>;
+  reconcileExpiredExecutingToolCall(id: string, nowIso?: string): Promise<boolean>;
   createApproval(approval: ToolApprovalRecord): Promise<ToolApprovalRecord>;
   getApproval(id: string): Promise<ToolApprovalRecord | null>;
   listPendingApprovals(): Promise<ToolApprovalRecord[]>;
@@ -250,10 +275,107 @@ export class D1ToolExecutionRepository implements ToolExecutionRepository {
   }
 
   async claimToolCallForExecution(id: string, ownerId = 'worker', leaseMs = 60_000): Promise<boolean> {
-    const leaseTag = `__LEASE__:${ownerId}:${new Date(Date.now() + leaseMs).toISOString()}`;
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + leaseMs).toISOString();
     const res = await this.db
-      .prepare(`UPDATE tool_calls SET status = 'pending', observation_summary = ? WHERE id = ? AND status = 'awaiting_approval'`)
-      .bind(leaseTag, id)
+      .prepare(
+        `UPDATE tool_calls
+         SET status = 'claimed', claim_owner = ?, claimed_at = ?, lease_expires_at = ?
+         WHERE id = ? AND (status = 'awaiting_approval' OR (status = 'claimed' AND lease_expires_at <= ?))`,
+      )
+      .bind(ownerId, nowIso, expiresAt, id, nowIso)
+      .run();
+    return (res.meta?.changes ?? 0) === 1;
+  }
+
+  async markToolCallExecuting(id: string, ownerId: string): Promise<boolean> {
+    const nowIso = new Date().toISOString();
+    const res = await this.db
+      .prepare(
+        `UPDATE tool_calls
+         SET status = 'executing', execution_started_at = ?
+         WHERE id = ? AND claim_owner = ? AND status = 'claimed'`,
+      )
+      .bind(nowIso, id, ownerId)
+      .run();
+    return (res.meta?.changes ?? 0) === 1;
+  }
+
+  async renewToolCallLease(id: string, ownerId: string, leaseMs = 60_000): Promise<boolean> {
+    const expiresAt = new Date(Date.now() + leaseMs).toISOString();
+    const res = await this.db
+      .prepare(
+        `UPDATE tool_calls
+         SET lease_expires_at = ?
+         WHERE id = ? AND claim_owner = ? AND status IN ('claimed', 'executing')`,
+      )
+      .bind(expiresAt, id, ownerId)
+      .run();
+    return (res.meta?.changes ?? 0) === 1;
+  }
+
+  async completeToolCallIfOwner(
+    id: string,
+    ownerId: string,
+    patch: { observationSummary: string; durationMs: number; retryCount: number },
+  ): Promise<boolean> {
+    const nowIso = new Date().toISOString();
+    const res = await this.db
+      .prepare(
+        `UPDATE tool_calls
+         SET status = 'completed', observation_summary = ?, duration_ms = ?, retry_count = ?, completed_at = ?
+         WHERE id = ? AND claim_owner = ? AND status IN ('claimed', 'executing')`,
+      )
+      .bind(patch.observationSummary, patch.durationMs, patch.retryCount, nowIso, id, ownerId)
+      .run();
+    return (res.meta?.changes ?? 0) === 1;
+  }
+
+  async failToolCallIfOwner(
+    id: string,
+    ownerId: string,
+    patch: { observationSummary: string; durationMs: number; retryCount: number },
+  ): Promise<boolean> {
+    const nowIso = new Date().toISOString();
+    const res = await this.db
+      .prepare(
+        `UPDATE tool_calls
+         SET status = 'failed', observation_summary = ?, duration_ms = ?, retry_count = ?, completed_at = ?
+         WHERE id = ? AND claim_owner = ? AND status IN ('claimed', 'executing')`,
+      )
+      .bind(patch.observationSummary, patch.durationMs, patch.retryCount, nowIso, id, ownerId)
+      .run();
+    return (res.meta?.changes ?? 0) === 1;
+  }
+
+  async markOutcomeUnknownIfOwner(
+    id: string,
+    ownerId: string,
+    observationSummary: string,
+    durationMs = 0,
+  ): Promise<boolean> {
+    const nowIso = new Date().toISOString();
+    const res = await this.db
+      .prepare(
+        `UPDATE tool_calls
+         SET status = 'outcome_unknown', observation_summary = ?, duration_ms = ?, completed_at = ?
+         WHERE id = ? AND claim_owner = ? AND status IN ('claimed', 'executing')`,
+      )
+      .bind(observationSummary, durationMs, nowIso, id, ownerId)
+      .run();
+    return (res.meta?.changes ?? 0) === 1;
+  }
+
+  async reconcileExpiredExecutingToolCall(id: string, nowIso = new Date().toISOString()): Promise<boolean> {
+    const res = await this.db
+      .prepare(
+        `UPDATE tool_calls
+         SET status = 'outcome_unknown',
+             observation_summary = 'Execution lease expired while executing; marked outcome_unknown.',
+             completed_at = ?
+         WHERE id = ? AND status IN ('executing', 'pending') AND (lease_expires_at IS NULL OR lease_expires_at <= ?)`,
+      )
+      .bind(nowIso, id, nowIso)
       .run();
     return (res.meta?.changes ?? 0) === 1;
   }
@@ -329,6 +451,10 @@ function rowToToolCall(r: Record<string, unknown>): ToolCallRecord {
     durationMs: Number(r.duration_ms ?? 0),
     createdAt: String(r.created_at),
     completedAt: r.completed_at ? String(r.completed_at) : null,
+    claimOwner: r.claim_owner ? String(r.claim_owner) : null,
+    claimedAt: r.claimed_at ? String(r.claimed_at) : null,
+    leaseExpiresAt: r.lease_expires_at ? String(r.lease_expires_at) : null,
+    executionStartedAt: r.execution_started_at ? String(r.execution_started_at) : null,
   };
 }
 
@@ -402,9 +528,107 @@ export class InMemoryToolExecutionRepository implements ToolExecutionRepository 
   }
   async claimToolCallForExecution(id: string, ownerId = 'worker', leaseMs = 60_000): Promise<boolean> {
     const cur = this.calls.get(id);
-    if (!cur || cur.status !== 'awaiting_approval') return false;
-    const leaseTag = `__LEASE__:${ownerId}:${new Date(Date.now() + leaseMs).toISOString()}`;
-    this.calls.set(id, { ...cur, status: 'pending', observationSummary: leaseTag });
+    if (!cur) return false;
+    const nowIso = new Date().toISOString();
+    const canClaim =
+      cur.status === 'awaiting_approval' ||
+      (cur.status === 'claimed' && !!cur.leaseExpiresAt && cur.leaseExpiresAt <= nowIso);
+    if (!canClaim) return false;
+    const expiresAt = new Date(Date.now() + leaseMs).toISOString();
+    this.calls.set(id, {
+      ...cur,
+      status: 'claimed',
+      claimOwner: ownerId,
+      claimedAt: nowIso,
+      leaseExpiresAt: expiresAt,
+    });
+    return true;
+  }
+  async markToolCallExecuting(id: string, ownerId: string): Promise<boolean> {
+    const cur = this.calls.get(id);
+    if (!cur || cur.status !== 'claimed' || cur.claimOwner !== ownerId) return false;
+    this.calls.set(id, {
+      ...cur,
+      status: 'executing',
+      executionStartedAt: new Date().toISOString(),
+    });
+    return true;
+  }
+  async renewToolCallLease(id: string, ownerId: string, leaseMs = 60_000): Promise<boolean> {
+    const cur = this.calls.get(id);
+    if (!cur || cur.claimOwner !== ownerId || (cur.status !== 'claimed' && cur.status !== 'executing')) {
+      return false;
+    }
+    this.calls.set(id, { ...cur, leaseExpiresAt: new Date(Date.now() + leaseMs).toISOString() });
+    return true;
+  }
+  async completeToolCallIfOwner(
+    id: string,
+    ownerId: string,
+    patch: { observationSummary: string; durationMs: number; retryCount: number },
+  ): Promise<boolean> {
+    const cur = this.calls.get(id);
+    if (!cur || cur.claimOwner !== ownerId || (cur.status !== 'claimed' && cur.status !== 'executing')) {
+      return false;
+    }
+    this.calls.set(id, {
+      ...cur,
+      status: 'completed',
+      observationSummary: patch.observationSummary,
+      durationMs: patch.durationMs,
+      retryCount: patch.retryCount,
+      completedAt: new Date().toISOString(),
+    });
+    return true;
+  }
+  async failToolCallIfOwner(
+    id: string,
+    ownerId: string,
+    patch: { observationSummary: string; durationMs: number; retryCount: number },
+  ): Promise<boolean> {
+    const cur = this.calls.get(id);
+    if (!cur || cur.claimOwner !== ownerId || (cur.status !== 'claimed' && cur.status !== 'executing')) {
+      return false;
+    }
+    this.calls.set(id, {
+      ...cur,
+      status: 'failed',
+      observationSummary: patch.observationSummary,
+      durationMs: patch.durationMs,
+      retryCount: patch.retryCount,
+      completedAt: new Date().toISOString(),
+    });
+    return true;
+  }
+  async markOutcomeUnknownIfOwner(
+    id: string,
+    ownerId: string,
+    observationSummary: string,
+    durationMs = 0,
+  ): Promise<boolean> {
+    const cur = this.calls.get(id);
+    if (!cur || cur.claimOwner !== ownerId || (cur.status !== 'claimed' && cur.status !== 'executing')) {
+      return false;
+    }
+    this.calls.set(id, {
+      ...cur,
+      status: 'outcome_unknown',
+      observationSummary,
+      durationMs,
+      completedAt: new Date().toISOString(),
+    });
+    return true;
+  }
+  async reconcileExpiredExecutingToolCall(id: string, nowIso = new Date().toISOString()): Promise<boolean> {
+    const cur = this.calls.get(id);
+    if (!cur || (cur.status !== 'executing' && cur.status !== 'pending')) return false;
+    if (cur.leaseExpiresAt && cur.leaseExpiresAt > nowIso) return false;
+    this.calls.set(id, {
+      ...cur,
+      status: 'outcome_unknown',
+      observationSummary: 'Execution lease expired while executing; marked outcome_unknown.',
+      completedAt: nowIso,
+    });
     return true;
   }
   async createApproval(approval: ToolApprovalRecord): Promise<ToolApprovalRecord> {

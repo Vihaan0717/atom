@@ -111,7 +111,10 @@ export class ReactToolEngine {
     const isCrashRecovery =
       decision === 'approved' &&
       existingApproval.status === 'approved' &&
-      approvedCall?.status === 'awaiting_approval';
+      (approvedCall?.status === 'awaiting_approval' ||
+        approvedCall?.status === 'claimed' ||
+        approvedCall?.status === 'executing' ||
+        approvedCall?.status === 'pending');
 
     if (existingApproval.status !== 'pending' && !isCrashRecovery) {
       throw new Error(`Approval '${approvalId}' already decided (${existingApproval.status}).`);
@@ -157,22 +160,20 @@ export class ReactToolEngine {
     if (!claimed) {
       const latestCalls = await this.repo.listToolCalls(exec.id);
       const latestCall = latestCalls.find((c) => c.id === existingApproval.toolCallId);
-      if (latestCall?.status === 'pending') {
-        const obs = latestCall.observationSummary ?? '';
-        const leaseMatch = obs.match(/^__LEASE__:([^:]+):(.+)$/);
-        const leaseExpired = leaseMatch ? Date.parse(leaseMatch[2]!) <= Date.now() : false;
-        if (leaseExpired) {
-          await this.repo.updateToolCall(existingApproval.toolCallId, {
-            status: 'outcome_unknown',
-            observationSummary: `Execution lease expired (owner=${leaseMatch?.[1] ?? 'unknown'}); marked outcome_unknown.`,
-            completedAt: new Date().toISOString(),
-          });
+      if (latestCall?.status === 'executing' || latestCall?.status === 'pending') {
+        const reconciled = await this.repo.reconcileExpiredExecutingToolCall(existingApproval.toolCallId);
+        if (reconciled) {
           throw new Error(
-            `OUTCOME_UNKNOWN_LOCKED: Approved tool call '${existingApproval.toolCallId}' lease expired and was marked outcome_unknown.`,
+            `OUTCOME_UNKNOWN_LOCKED: Approved tool call '${existingApproval.toolCallId}' lease expired while executing and was marked outcome_unknown.`,
           );
         }
         throw new Error(
           `TOOL_CALL_IN_FLIGHT: Approved tool call '${existingApproval.toolCallId}' is currently in flight.`,
+        );
+      }
+      if (latestCall?.status === 'claimed') {
+        throw new Error(
+          `TOOL_CALL_IN_FLIGHT: Approved tool call '${existingApproval.toolCallId}' is currently claimed.`,
         );
       }
       if (latestCall?.status === 'completed') {
@@ -182,6 +183,13 @@ export class ReactToolEngine {
       }
       throw new Error(
         `OUTCOME_UNKNOWN_LOCKED: Approved tool call '${existingApproval.toolCallId}' is in state '${latestCall?.status ?? 'unknown'}'.`,
+      );
+    }
+
+    const markedExecuting = await this.repo.markToolCallExecuting(existingApproval.toolCallId, claimOwner);
+    if (!markedExecuting) {
+      throw new Error(
+        `TOOL_CALL_OWNERSHIP_LOST: Failed to transition '${existingApproval.toolCallId}' to executing for owner '${claimOwner}'.`,
       );
     }
 
