@@ -74,6 +74,7 @@ export interface ToolExecutionRepository {
   getToolCallByIdempotency(idempotencyKey: string): Promise<ToolCallRecord | null>;
   updateToolCall(id: string, patch: Partial<ToolCallRecord>): Promise<void>;
   listToolCalls(executionId: string): Promise<ToolCallRecord[]>;
+  claimToolCallForExecution(id: string): Promise<boolean>;
   createApproval(approval: ToolApprovalRecord): Promise<ToolApprovalRecord>;
   getApproval(id: string): Promise<ToolApprovalRecord | null>;
   listPendingApprovals(): Promise<ToolApprovalRecord[]>;

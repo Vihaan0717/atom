@@ -163,25 +163,23 @@ export class ReactToolEngine {
       return { execution: blocked, toolCalls: await this.repo.listToolCalls(exec.id) };
     }
 
-    const repoWithClaim = this.repo as unknown as {
-      claimToolCallForExecution?: (id: string) => Promise<boolean>;
-    };
-    if (typeof repoWithClaim.claimToolCallForExecution === 'function') {
-      const claimed = await repoWithClaim.claimToolCallForExecution(existingApproval.toolCallId);
-      if (!claimed) {
-        await this.repo.updateToolCall(existingApproval.toolCallId, {
-          status: 'outcome_unknown',
-          observationSummary: 'Concurrent recovery or prior execution already claimed this tool call; marked outcome_unknown.',
-          completedAt: new Date().toISOString(),
-        });
+    const claimed = await this.repo.claimToolCallForExecution(existingApproval.toolCallId);
+    if (!claimed) {
+      const latestCalls = await this.repo.listToolCalls(exec.id);
+      const latestCall = latestCalls.find((c) => c.id === existingApproval.toolCallId);
+      if (latestCall?.status === 'pending') {
         throw new Error(
-          `OUTCOME_UNKNOWN_LOCKED: Approved tool call '${existingApproval.toolCallId}' could not be atomically claimed.`,
+          `TOOL_CALL_IN_FLIGHT: Approved tool call '${existingApproval.toolCallId}' is currently in flight.`,
         );
       }
-    } else {
-      await this.repo.updateToolCall(existingApproval.toolCallId, {
-        status: 'pending',
-      });
+      if (latestCall?.status === 'completed') {
+        throw new Error(
+          `TOOL_CALL_ALREADY_COMPLETED: Approved tool call '${existingApproval.toolCallId}' already completed.`,
+        );
+      }
+      throw new Error(
+        `OUTCOME_UNKNOWN_LOCKED: Approved tool call '${existingApproval.toolCallId}' is in state '${latestCall?.status ?? 'unknown'}'.`,
+      );
     }
 
     const args = JSON.parse(existingApproval.argsJson) as Record<string, unknown>;
