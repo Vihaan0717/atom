@@ -1,4 +1,5 @@
 import type { AgentId, TaskPriority, TaskRecord, TaskStatus } from './types';
+import { normalizeLegacyAgentId } from './agentRegistry';
 
 export interface WorkflowRunRecord {
   id: string;
@@ -137,7 +138,7 @@ export class D1TaskRepository implements TaskRepository {
       description: row.description,
       status: row.status as TaskStatus,
       priority: row.priority as TaskPriority,
-      assignedAgent: row.assigned_agent as AgentId,
+      assignedAgent: normalizeLegacyAgentId(row.assigned_agent),
       requestedBy: row.requested_by,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -154,7 +155,7 @@ export class D1TaskRepository implements TaskRepository {
       description: row.description,
       status: row.status as TaskStatus,
       priority: row.priority as TaskPriority,
-      assignedAgent: row.assigned_agent as AgentId,
+      assignedAgent: normalizeLegacyAgentId(row.assigned_agent),
       requestedBy: row.requested_by,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -266,7 +267,7 @@ export class D1AgentRunRepository implements AgentRunRepository {
       .all<Record<string, unknown>>();
     return (results ?? []).map((row) => ({
       id: String(row.id),
-      agentId: String(row.agent_id) as AgentId,
+      agentId: normalizeLegacyAgentId(row.agent_id),
       workflowId: String(row.workflow_id),
       status: row.status as AgentRunRecord['status'],
       inputSummary: String(row.input_summary),
@@ -340,8 +341,8 @@ export class D1AgentMessageRepository implements AgentMessageRepository {
       id: String(row.id),
       taskId: String(row.task_id),
       workflowId: String(row.workflow_id),
-      senderAgent: String(row.sender_agent) as AgentId,
-      receiverAgent: String(row.receiver_agent) as AgentId,
+      senderAgent: normalizeLegacyAgentId(row.sender_agent),
+      receiverAgent: normalizeLegacyAgentId(row.receiver_agent),
       messageType: String(row.message_type) as AgentMessageType,
       payload: JSON.parse(String(row.payload_json)),
       status: String(row.status) as AgentMessageRecord['status'],
@@ -361,8 +362,8 @@ export class D1AgentMessageRepository implements AgentMessageRepository {
       id: String(row.id),
       taskId: String(row.task_id),
       workflowId: String(row.workflow_id),
-      senderAgent: String(row.sender_agent) as AgentId,
-      receiverAgent: String(row.receiver_agent) as AgentId,
+      senderAgent: normalizeLegacyAgentId(row.sender_agent),
+      receiverAgent: normalizeLegacyAgentId(row.receiver_agent),
       messageType: String(row.message_type) as AgentMessageType,
       payload: JSON.parse(String(row.payload)) as Record<string, unknown>,
       status: row.status as AgentMessageRecord['status'],

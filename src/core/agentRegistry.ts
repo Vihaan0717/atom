@@ -92,6 +92,20 @@ export function getAllAgents(): readonly AgentDefinition[] {
   return CORE_AGENTS;
 }
 
+const VALID_AGENT_IDS = new Set<string>(CORE_AGENTS.map((a) => a.id));
+
+/**
+ * Maps historical persisted agent IDs (e.g. legacy 'business_development')
+ * to the current 9-agent taxonomy without rewriting immutable audit history.
+ */
+export function normalizeLegacyAgentId(raw: unknown): AgentId {
+  if (typeof raw === 'string') {
+    if (raw === 'business_development') return 'analyst';
+    if (VALID_AGENT_IDS.has(raw)) return raw as AgentId;
+  }
+  return 'jarvis';
+}
+
 export function getAgentById(id: AgentId): AgentDefinition | undefined {
   return CORE_AGENTS.find((a) => a.id === id);
 }

@@ -1,4 +1,5 @@
 import type { AgentId } from './types';
+import { normalizeLegacyAgentId } from './agentRegistry';
 
 export type ExecutionTerminalOrActiveStatus =
   | 'running'
@@ -149,7 +150,7 @@ export class D1ToolExecutionRepository implements ToolExecutionRepository {
     return {
       id: String(r.id),
       taskId: String(r.task_id),
-      agentId: r.agent_id as AgentId,
+      agentId: normalizeLegacyAgentId(r.agent_id),
       objective: String(r.objective),
       status: r.status as ExecutionTerminalOrActiveStatus,
       turnCount: Number(r.turn_count ?? 0),
@@ -465,7 +466,7 @@ function rowToApproval(r: Record<string, unknown>): ToolApprovalRecord {
     executionId: String(r.execution_id),
     toolCallId: String(r.tool_call_id),
     toolId: String(r.tool_id),
-    agentId: r.agent_id as AgentId,
+    agentId: normalizeLegacyAgentId(r.agent_id),
     argsJson: String(r.args_json),
     status: r.status as ToolApprovalRecord['status'],
     decidedBy: r.decided_by ? String(r.decided_by) : null,
@@ -749,7 +750,7 @@ export class D1TaskLifecycleRepository {
     return {
       taskId: String(row.id),
       state: ((meta.lifecycleState as TaskLifecycleState) ?? (String(row.status).toUpperCase() as TaskLifecycleState)),
-      agentId: (row.assigned_agent as AgentId) ?? 'jarvis',
+      agentId: normalizeLegacyAgentId(row.assigned_agent),
       objective: (meta.objective as string) ?? String(row.title),
       preconditions: (meta.preconditions as string[]) ?? [],
       constraints: (meta.constraints as string[]) ?? [],

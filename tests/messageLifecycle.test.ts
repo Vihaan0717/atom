@@ -2409,4 +2409,198 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
     const calls = await repo.listToolCalls('exec-late-1');
     expect(calls[0]?.status).toBe('outcome_unknown');
   });
+
+  it('prevents a late-resolving uncooperative tool in ReactToolEngine.resumeAfterApproval() from overwriting reconciled outcome_unknown on shared SQLite', async () => {
+    vi.useFakeTimers();
+    try {
+      const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+      const { D1ToolExecutionRepository } = await import('../src/core/cap03Repositories');
+      const { DatabaseSync } = await import('node:sqlite');
+      const sqlite = new DatabaseSync(':memory:');
+      sqlite.exec(`
+        CREATE TABLE tool_executions (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          objective TEXT NOT NULL,
+          status TEXT NOT NULL,
+          turn_count INTEGER NOT NULL DEFAULT 0,
+          tool_call_count INTEGER NOT NULL DEFAULT 0,
+          tokens_used INTEGER NOT NULL DEFAULT 0,
+          final_output TEXT,
+          error_details TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE tool_calls (
+          id TEXT PRIMARY KEY,
+          execution_id TEXT NOT NULL,
+          turn_number INTEGER NOT NULL,
+          call_id TEXT NOT NULL,
+          tool_id TEXT NOT NULL,
+          args_hash TEXT NOT NULL,
+          idempotency_key TEXT NOT NULL UNIQUE,
+          policy_decision TEXT NOT NULL,
+          policy_reason TEXT NOT NULL,
+          status TEXT NOT NULL,
+          retry_count INTEGER NOT NULL DEFAULT 0,
+          observation_summary TEXT,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          completed_at TEXT,
+          claim_owner TEXT,
+          claimed_at TEXT,
+          lease_expires_at TEXT,
+          execution_started_at TEXT
+        );
+        CREATE TABLE tool_approvals (
+          id TEXT PRIMARY KEY,
+          execution_id TEXT NOT NULL,
+          tool_call_id TEXT NOT NULL,
+          tool_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          args_json TEXT NOT NULL,
+          status TEXT NOT NULL,
+          decided_by TEXT,
+          decided_at TEXT,
+          reason TEXT,
+          created_at TEXT NOT NULL
+        );
+      `);
+
+      const makeD1 = () => ({
+        prepare: (sql: string) => ({
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          bind: (...args: any[]) => ({
+            run: async () => {
+              const info = sqlite.prepare(sql).run(...args);
+              return { meta: { changes: info.changes } };
+            },
+            first: async <T = unknown>() => (sqlite.prepare(sql).get(...args) as T | undefined) ?? null,
+            all: async <T = unknown>() => ({ results: sqlite.prepare(sql).all(...args) as T[] }),
+          }),
+        }),
+      });
+
+      const repoA = new D1ToolExecutionRepository(makeD1() as never);
+      const repoB = new D1ToolExecutionRepository(makeD1() as never);
+      vi.spyOn(repoA, 'renewToolCallLease').mockResolvedValue(false);
+      let execCount = 0;
+      let resolveLate!: (val: { ok: true; output: { late: true } }) => void;
+
+      const uncooperativeTool = {
+        id: 'e2e_late_tool',
+        name: 'e2e_late_tool',
+        description: 'Ignores AbortSignal and resolves late',
+        idempotent: true,
+        requiresOwnerApproval: true,
+        allowedRoles: ['developer'],
+        requiredPermission: 'read_only' as const,
+        timeoutMs: 120_000,
+        inputSchema: { type: 'object' as const, properties: {}, required: [] },
+        execute: () => {
+          execCount += 1;
+          return new Promise<{ ok: true; output: { late: true } }>((resolve) => {
+            resolveLate = resolve;
+          });
+        },
+      };
+
+      const engine = new ReactToolEngine(
+        {
+          generate: vi.fn().mockResolvedValueOnce({
+            provider: 'mock',
+            content: '',
+            tokensUsed: 5,
+            functionCalls: [{ name: 'e2e_late_tool', args: {} }],
+          }),
+        } as never,
+        {
+          get: () => uncooperativeTool,
+          getTool: () => uncooperativeTool,
+          listForAgent: () => [uncooperativeTool],
+        } as never,
+        { checkPermission: vi.fn().mockReturnValue({ allowed: true }) } as never,
+        repoA,
+        { updateStatus: vi.fn().mockResolvedValue(undefined) } as never,
+      );
+
+      const first = await engine.execute({
+        taskId: 'task-e2e-late',
+        operationId: 'op-e2e-late',
+        agentId: 'developer',
+        objective: 'Test E2E late result',
+        memoryEnabled: false,
+        maxTurns: 2,
+      });
+
+      const resumePromise = engine.resumeAfterApproval(
+        first.pendingApproval!.id,
+        'approved',
+        'owner@example.com',
+      );
+      const rejection = expect(resumePromise).rejects.toThrow('LEASE_LOST');
+
+      // Advance past 20s heartbeat so LEASE_LOST fires, then past 60s lease so repoB reconciles it to outcome_unknown
+      await vi.advanceTimersByTimeAsync(20_050);
+      await rejection;
+      await vi.advanceTimersByTimeAsync(45_000);
+      await repoB.reconcileExpiredExecutingToolCall(first.pendingApproval!.toolCallId);
+
+      // Now the uncooperative tool resolves late
+      resolveLate({ ok: true, output: { late: true } });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const calls = await repoB.listToolCalls(first.execution.id);
+      expect(execCount).toBe(1);
+      expect(calls[0]?.status).toBe('outcome_unknown');
+      sqlite.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('hydrates legacy business_development records as analyst in D1 repositories', async () => {
+    const { D1ToolExecutionRepository } = await import('../src/core/cap03Repositories');
+    const { DatabaseSync } = await import('node:sqlite');
+    const sqlite = new DatabaseSync(':memory:');
+    sqlite.exec(`
+      CREATE TABLE tool_executions (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        objective TEXT NOT NULL,
+        status TEXT NOT NULL,
+        turn_count INTEGER NOT NULL DEFAULT 0,
+        tool_call_count INTEGER NOT NULL DEFAULT 0,
+        tokens_used INTEGER NOT NULL DEFAULT 0,
+        final_output TEXT,
+        error_details TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    const now = new Date().toISOString();
+    sqlite
+      .prepare(
+        `INSERT INTO tool_executions (id, task_id, agent_id, objective, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run('exec-legacy-1', 'task-legacy-1', 'business_development', 'Legacy growth task', 'completed', now, now);
+
+    const d1 = {
+      prepare: (sql: string) => ({
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        bind: (...args: any[]) => ({
+          first: async <T = unknown>() => (sqlite.prepare(sql).get(...args) as T | undefined) ?? null,
+        }),
+      }),
+    };
+
+    const repo = new D1ToolExecutionRepository(d1 as never);
+    const hydrated = await repo.getExecution('exec-legacy-1');
+    expect(hydrated?.agentId).toBe('analyst');
+    sqlite.close();
+  });
 });

@@ -33,9 +33,20 @@ import { WorkflowDagEngine } from '../src/core/workflowDagEngine';
 import { handleRequest } from '../src/worker/index';
 
 describe('AEGIS 3.0 Phase 1 & 2', () => {
-  it('registers all 10 permanent logical agents including JARVIS and AEGIS Growth', () => {
+  it('registers all 9 permanent logical agents including JARVIS and Analyst', () => {
     const agents = getAllAgents();
     expect(agents).toHaveLength(9);
+    expect(agents.map((a) => a.id)).toEqual([
+      'jarvis',
+      'commander',
+      'research',
+      'developer',
+      'analyst',
+      'auditor',
+      'automation',
+      'memory',
+      'document',
+    ]);
     expect(getAgentById('jarvis')?.name).toBe('JARVIS');
     expect(getAgentById('commander')?.code).toBe('02');
     expect(getAgentById('document')?.code).toBe('09');
@@ -1240,7 +1251,7 @@ describe('AEGIS 3.0 Phase 1 & 2', () => {
     expect(cmp.uncertaintyNote).toContain('Small sample size');
   });
 
-  it('P0: Centralized ApiClient talks to Worker API, handles HTTP/JSON errors, and returns 10 agents', async () => {
+  it('P0: Centralized ApiClient talks to Worker API, handles HTTP/JSON errors, and returns 9 agents', async () => {
     const client = new ApiClient({
       baseUrl: 'http://localhost',
       fetchImpl: (input, init) => handleRequest(new Request(input, init)),
