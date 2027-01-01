@@ -333,13 +333,7 @@ export class ReactToolEngine {
         }
 
         const argsHash = await computeSha256Hex(JSON.stringify(call.arguments));
-        const idempotencyKey = `${exec.id}:t${turn}:${call.callId}:${call.toolName}`;
-
-        const existingCall = await this.repo.getToolCallByIdempotency(idempotencyKey);
-        if (existingCall && existingCall.status === 'completed') {
-          turnObservations.push(existingCall.observationSummary ?? '');
-          continue;
-        }
+        const idempotencyKey = `${input.taskId}:${call.toolName}:${argsHash}`;
 
         const tool = this.registry.get(call.toolName);
         if (!tool) {
@@ -396,6 +390,11 @@ export class ReactToolEngine {
           turnObservations.push(
             `[UNTRUSTED_TOOL_OBSERVATION tool=${tool.id} callId=${call.callId}]\n{"errorCode":"repeated_action","message":"Identical call repeated without state change."}\n[/UNTRUSTED_TOOL_OBSERVATION]`,
           );
+          continue;
+        }
+
+        if (existingByIdempotency?.status === 'completed') {
+          turnObservations.push(existingByIdempotency.observationSummary ?? '');
           continue;
         }
 

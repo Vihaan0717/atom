@@ -1485,4 +1485,73 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
     expect(res.toolCalls).toHaveLength(1);
     expect(res.toolCalls[0]?.status).toBe('outcome_unknown');
   });
+
+  it('blocks re-execution across separate engine.execute() runs for the same logical taskId + tool + args', async () => {
+    const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+    const { InMemoryToolExecutionRepository } = await import('../src/core/cap03Repositories');
+    const repo = new InMemoryToolExecutionRepository();
+    let executeCount = 0;
+
+    const slowTool = {
+      id: 'cross_exec_timeout_tool',
+      name: 'cross_exec_timeout_tool',
+      description: 'Times out without settling',
+      idempotent: true,
+      allowedRoles: ['developer'],
+      requiredPermission: 'read_only' as const,
+      timeoutMs: 20,
+      inputSchema: { type: 'object' as const, properties: {}, required: [] },
+      execute: () => {
+        executeCount += 1;
+        return new Promise<never>(() => {});
+      },
+    };
+
+    const makeAi = () => ({
+      generate: vi
+        .fn()
+        .mockResolvedValueOnce({
+          provider: 'mock',
+          content: '',
+          tokensUsed: 5,
+          functionCalls: [{ name: 'cross_exec_timeout_tool', args: {} }],
+        })
+        .mockResolvedValueOnce({
+          provider: 'mock',
+          content: 'Done.',
+          tokensUsed: 5,
+        }),
+    });
+
+    const makeEngine = () =>
+      new ReactToolEngine(
+        makeAi() as never,
+        {
+          get: vi.fn().mockReturnValue(slowTool),
+          getTool: vi.fn().mockReturnValue(slowTool),
+          listForAgent: vi.fn().mockReturnValue([slowTool]),
+        } as never,
+        { checkPermission: vi.fn().mockReturnValue({ allowed: true }) } as never,
+        repo,
+        { updateStatus: vi.fn().mockResolvedValue(undefined) } as never,
+      );
+
+    await makeEngine().execute({
+      taskId: 'task-cross-exec-lock',
+      agentId: 'developer',
+      objective: 'First execution times out',
+      memoryEnabled: false,
+      maxTurns: 2,
+    });
+
+    await makeEngine().execute({
+      taskId: 'task-cross-exec-lock',
+      agentId: 'developer',
+      objective: 'Second execution must be blocked',
+      memoryEnabled: false,
+      maxTurns: 2,
+    });
+
+    expect(executeCount).toBe(1);
+  });
 });
