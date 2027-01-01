@@ -591,20 +591,25 @@ export class ReactToolEngine {
       let heartbeatId: ReturnType<typeof setInterval> | undefined;
       let onAbort: (() => void) | undefined;
       const attemptController = new AbortController();
+      const racers: Array<Promise<ToolExecutionOutput>> = [];
       if (claimOwner) {
-        heartbeatId = setInterval(() => {
-          void this.repo.renewToolCallLease(toolCallRecordId, claimOwner, 60_000).then((ok) => {
-            if (!ok) {
-              attemptController.abort(new Error('LEASE_LOST'));
-            }
-          });
-        }, 20_000);
+        racers.push(
+          new Promise<ToolExecutionOutput>((_, reject) => {
+            heartbeatId = setInterval(() => {
+              void this.repo.renewToolCallLease(toolCallRecordId, claimOwner, 60_000).then((ok) => {
+                if (!ok) {
+                  attemptController.abort(new Error('LEASE_LOST'));
+                  reject(new Error('LEASE_LOST: Execution lease lost during tool execution.'));
+                }
+              });
+            }, 20_000);
+          }),
+        );
       }
       try {
         if (signal?.aborted) {
           throw new Error('TOOL_ABORTED: Execution lease lost or caller aborted.');
         }
-        const racers: Array<Promise<ToolExecutionOutput>> = [];
         if (signal) {
           racers.push(
             new Promise<ToolExecutionOutput>((_, reject) => {
@@ -638,6 +643,9 @@ export class ReactToolEngine {
         if (out.ok || !out.retryable || !tool.idempotent || retries === 1) break;
         retries += 1;
       } catch (err) {
+        if (err instanceof Error && err.message.startsWith('LEASE_LOST')) {
+          throw err;
+        }
         if (err instanceof Error && err.message.startsWith('TOOL_ABORTED')) {
           const status = toolStarted ? 'outcome_unknown' : 'failed';
           const errorCode = toolStarted ? 'tool_aborted' : 'tool_aborted_before_start';

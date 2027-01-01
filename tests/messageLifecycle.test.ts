@@ -2154,4 +2154,71 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
     expect(calls2[0]?.status).toBe('outcome_unknown');
     sqlite.close();
   });
+
+  it('aborts and rejects with LEASE_LOST without retrying when heartbeat renewal fails during resumeAfterApproval()', async () => {
+    vi.useFakeTimers();
+    try {
+      const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+      const { InMemoryToolExecutionRepository } = await import('../src/core/cap03Repositories');
+      const repo = new InMemoryToolExecutionRepository();
+      vi.spyOn(repo, 'renewToolCallLease').mockResolvedValue(false);
+      let execCount = 0;
+
+      const longTool = {
+        id: 'heartbeat_loss_tool',
+        name: 'heartbeat_loss_tool',
+        description: 'Long running idempotent tool',
+        idempotent: true,
+        requiresOwnerApproval: true,
+        allowedRoles: ['developer'],
+        requiredPermission: 'read_only' as const,
+        timeoutMs: 120_000,
+        inputSchema: { type: 'object' as const, properties: {}, required: [] },
+        execute: () => {
+          execCount += 1;
+          return new Promise<never>(() => {});
+        },
+      };
+
+      const engine = new ReactToolEngine(
+        {
+          generate: vi.fn().mockResolvedValueOnce({
+            provider: 'mock',
+            content: '',
+            tokensUsed: 5,
+            functionCalls: [{ name: 'heartbeat_loss_tool', args: {} }],
+          }),
+        } as never,
+        {
+          get: () => longTool,
+          getTool: () => longTool,
+          listForAgent: () => [longTool],
+        } as never,
+        { checkPermission: vi.fn().mockReturnValue({ allowed: true }) } as never,
+        repo,
+        { updateStatus: vi.fn().mockResolvedValue(undefined) } as never,
+      );
+
+      const first = await engine.execute({
+        taskId: 'task-hb-loss',
+        operationId: 'op-hb-loss',
+        agentId: 'developer',
+        objective: 'Test heartbeat lease loss',
+        memoryEnabled: false,
+        maxTurns: 2,
+      });
+
+      const resumePromise = engine.resumeAfterApproval(
+        first.pendingApproval!.id,
+        'approved',
+        'owner@example.com',
+      );
+      const rejection = expect(resumePromise).rejects.toThrow('LEASE_LOST');
+      await vi.advanceTimersByTimeAsync(20_050);
+      await rejection;
+      expect(execCount).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
