@@ -1114,18 +1114,19 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
         retrievalService,
       );
     }
+    const operationId =
+      (typeof (body as { operationId?: unknown }).operationId === 'string'
+        ? (body as { operationId: string }).operationId
+        : undefined) ??
+      request.headers.get('x-idempotency-key') ??
+      undefined;
     const result = await engineForRequest.execute({
-      taskId: body.taskId ?? `task-${crypto.randomUUID()}`,
+      taskId: body.taskId ?? (operationId ? `task-op-${operationId}` : `task-${crypto.randomUUID()}`),
       agentId: body.agentId as never,
       objective: body.objective,
       workspaceFiles: body.workspaceFiles,
       maxTurns: body.maxTurns,
-      operationId:
-        (typeof (body as { operationId?: unknown }).operationId === 'string'
-          ? (body as { operationId: string }).operationId
-          : undefined) ??
-        request.headers.get('x-idempotency-key') ??
-        undefined,
+      operationId,
     });
     return json(result, 201);
   }

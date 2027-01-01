@@ -1716,4 +1716,76 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
       engine.resumeAfterApproval(first.pendingApproval!.id, 'approved', 'owner@example.com'),
     ).rejects.toThrow('already decided');
   });
+
+  it('atomically allows only one concurrent resumeAfterApproval() to execute the approved tool', async () => {
+    const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+    const { InMemoryToolExecutionRepository } = await import('../src/core/cap03Repositories');
+    const repo = new InMemoryToolExecutionRepository();
+    let approvedExecCount = 0;
+
+    const approvalTool = {
+      id: 'concurrent_approval_tool',
+      name: 'concurrent_approval_tool',
+      description: 'Requires owner approval',
+      idempotent: false,
+      requiresOwnerApproval: true,
+      allowedRoles: ['developer'],
+      requiredPermission: 'read_only' as const,
+      timeoutMs: 5000,
+      inputSchema: { type: 'object' as const, properties: {}, required: [] },
+      execute: async () => {
+        approvedExecCount += 1;
+        return { ok: true, output: { approved: true } };
+      },
+    };
+
+    const mockAi = {
+      generate: vi
+        .fn()
+        .mockResolvedValueOnce({
+          provider: 'mock',
+          content: '',
+          tokensUsed: 5,
+          functionCalls: [{ name: 'concurrent_approval_tool', args: {} }],
+        })
+        .mockResolvedValue({
+          provider: 'mock',
+          content: 'Done.',
+          tokensUsed: 5,
+        }),
+    };
+
+    const engine = new ReactToolEngine(
+      mockAi as never,
+      {
+        get: () => approvalTool,
+        getTool: () => approvalTool,
+        listForAgent: () => [approvalTool],
+      } as never,
+      { checkPermission: vi.fn().mockReturnValue({ allowed: true }) } as never,
+      repo,
+      { updateStatus: vi.fn().mockResolvedValue(undefined) } as never,
+    );
+
+    const first = await engine.execute({
+      taskId: 'task-concurrent-approval',
+      operationId: 'op-concurrent-1',
+      agentId: 'developer',
+      objective: 'Run concurrent approval test',
+      memoryEnabled: false,
+      maxTurns: 2,
+    });
+
+    const results = await Promise.allSettled([
+      engine.resumeAfterApproval(first.pendingApproval!.id, 'approved', 'owner@example.com'),
+      engine.resumeAfterApproval(first.pendingApproval!.id, 'approved', 'owner@example.com'),
+    ]);
+
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected') as PromiseRejectedResult[];
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(String(rejected[0]?.reason)).toContain('already decided');
+    expect(approvedExecCount).toBe(1);
+  });
 });

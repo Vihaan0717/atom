@@ -290,13 +290,14 @@ export class D1ToolExecutionRepository implements ToolExecutionRepository {
     decidedBy: string,
     reason?: string,
   ): Promise<ToolApprovalRecord | null> {
-    const cur = await this.getApproval(id);
-    if (!cur || cur.status !== 'pending') return cur;
     const now = new Date().toISOString();
-    await this.db
-      .prepare(`UPDATE tool_approvals SET status = ?, decided_by = ?, decided_at = ?, reason = ? WHERE id = ?`)
+    const res = await this.db
+      .prepare(`UPDATE tool_approvals SET status = ?, decided_by = ?, decided_at = ?, reason = ? WHERE id = ? AND status = 'pending'`)
       .bind(decision, decidedBy, now, reason ?? null, id)
       .run();
+    if ((res.meta?.changes ?? 0) === 0) {
+      throw new Error(`Approval '${id}' already decided or not pending.`);
+    }
     return this.getApproval(id);
   }
 }
@@ -407,7 +408,10 @@ export class InMemoryToolExecutionRepository implements ToolExecutionRepository 
     reason?: string,
   ): Promise<ToolApprovalRecord | null> {
     const cur = this.approvals.get(id);
-    if (!cur || cur.status !== 'pending') return cur ? { ...cur } : null;
+    if (!cur) throw new Error('Approval record not found.');
+    if (cur.status !== 'pending') {
+      throw new Error(`Approval '${id}' already decided (${cur.status}).`);
+    }
     const next: ToolApprovalRecord = {
       ...cur,
       status: decision,
