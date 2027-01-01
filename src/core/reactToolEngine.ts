@@ -506,13 +506,15 @@ export class ReactToolEngine {
     let out: ToolExecutionOutput | null = null;
 
     while (retries <= 1) {
-      if (signal?.aborted) {
-        throw new Error('TOOL_ABORTED: Execution lease lost or caller aborted.');
-      }
+      let toolStarted = false;
+      let toolSettled = false;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       let onAbort: (() => void) | undefined;
       const attemptController = new AbortController();
       try {
+        if (signal?.aborted) {
+          throw new Error('TOOL_ABORTED: Execution lease lost or caller aborted.');
+        }
         const racers: Array<Promise<ToolExecutionOutput>> = [];
         if (signal) {
           racers.push(
@@ -536,15 +538,26 @@ export class ReactToolEngine {
             }, tool.timeoutMs);
           }),
         );
-        racers.unshift(tool.execute(args, { ...ctx, signal: attemptController.signal }));
+        toolStarted = true;
+        const execPromise = tool
+          .execute(args, { ...ctx, signal: attemptController.signal })
+          .finally(() => {
+            toolSettled = true;
+          });
+        racers.unshift(execPromise);
         out = await Promise.race(racers);
         if (out.ok || !out.retryable || !tool.idempotent || retries === 1) break;
         retries += 1;
       } catch (err) {
         if (err instanceof Error && err.message.startsWith('TOOL_ABORTED')) {
-          const msg = `[UNTRUSTED_TOOL_OBSERVATION tool=${tool.id}]\n{"errorCode":"tool_aborted","message":"Tool execution aborted by lease-loss or caller signal."}\n[/UNTRUSTED_TOOL_OBSERVATION]`;
+          const status = toolStarted ? 'outcome_unknown' : 'failed';
+          const errorCode = toolStarted ? 'tool_aborted' : 'tool_aborted_before_start';
+          const message = toolStarted
+            ? 'Tool execution aborted by lease-loss or caller signal.'
+            : 'Tool execution aborted before startup.';
+          const msg = `[UNTRUSTED_TOOL_OBSERVATION tool=${tool.id}]\n{"errorCode":"${errorCode}","message":"${message}"}\n[/UNTRUSTED_TOOL_OBSERVATION]`;
           await this.repo.updateToolCall(toolCallRecordId, {
-            status: 'outcome_unknown',
+            status,
             retryCount: retries,
             observationSummary: msg,
             durationMs: Date.now() - start,
@@ -552,8 +565,11 @@ export class ReactToolEngine {
           throw err;
         }
         const isTimeout = err instanceof Error && err.message === 'TOOL_TIMEOUT';
-        if (isTimeout && !tool.idempotent) {
-          const msg = `[UNTRUSTED_TOOL_OBSERVATION tool=${tool.id}]\n{"errorCode":"outcome_unknown","message":"Non-idempotent tool timed out."}\n[/UNTRUSTED_TOOL_OBSERVATION]`;
+        if (isTimeout && (!tool.idempotent || !toolSettled)) {
+          const message = !tool.idempotent
+            ? 'Non-idempotent tool timed out.'
+            : 'Tool timed out without settling; retry skipped to prevent overlapping execution.';
+          const msg = `[UNTRUSTED_TOOL_OBSERVATION tool=${tool.id}]\n{"errorCode":"outcome_unknown","message":"${message}"}\n[/UNTRUSTED_TOOL_OBSERVATION]`;
           await this.repo.updateToolCall(toolCallRecordId, {
             status: 'outcome_unknown',
             retryCount: retries,

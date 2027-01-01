@@ -1904,6 +1904,12 @@ export async function runScheduledLifecycleRecovery(
             repos.tasks,
             recoverySkillRouter
           );
+          if (!Array.isArray(originalMsg.payload.taskPermissions)) {
+            throw new Error(`RECOVERY_PERMISSIONS_MISSING: No taskPermissions array found for message '${rec.messageId}'.`);
+          }
+          const taskPermissions = originalMsg.payload.taskPermissions.filter(
+            (p): p is string => typeof p === 'string'
+          );
           const run = await repos.runs.create({
             id: `run-${crypto.randomUUID()}`,
             agentId: rec.receiverAgent,
@@ -1912,9 +1918,6 @@ export async function runScheduledLifecycleRecovery(
             inputSummary: prompt,
             startedAt: new Date().toISOString(),
           });
-          const taskPermissions = Array.isArray(originalMsg.payload.taskPermissions)
-            ? originalMsg.payload.taskPermissions.filter((p): p is string => typeof p === 'string')
-            : undefined;
           try {
             const execRes = await recoveryEngine.execute({
               taskId: originalMsg.taskId,

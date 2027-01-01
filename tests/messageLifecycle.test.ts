@@ -1079,4 +1079,183 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
     expect(ctxSignalAborted).toBe(true);
     expect(res.execution.status).toBe('failed');
   });
+
+  it('does not retry an idempotent tool after TOOL_TIMEOUT if it ignores ctx.signal and remains unsettled', async () => {
+    const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+    let executeCount = 0;
+
+    const ignoringTool = {
+      id: 'ignoring_timeout_tool',
+      name: 'ignoring_timeout_tool',
+      description: 'Ignores ctx.signal and never settles',
+      idempotent: true,
+      allowedRoles: ['developer'],
+      requiredPermission: 'read_only' as const,
+      timeoutMs: 20,
+      inputSchema: { type: 'object' as const, properties: {}, required: [] },
+      execute: () => {
+        executeCount += 1;
+        return new Promise<never>(() => {
+          // Intentionally ignores ctx.signal and never settles
+        });
+      },
+    };
+
+    const mockAi = {
+      generate: vi
+        .fn()
+        .mockResolvedValueOnce({
+          provider: 'mock',
+          content: '',
+          tokensUsed: 5,
+          functionCalls: [{ name: 'ignoring_timeout_tool', args: {} }],
+        })
+        .mockResolvedValueOnce({
+          provider: 'mock',
+          content: 'Done.',
+          tokensUsed: 5,
+        }),
+    };
+
+    const mockRegistry = {
+      get: vi.fn().mockReturnValue(ignoringTool),
+      getTool: vi.fn().mockReturnValue(ignoringTool),
+      listForAgent: vi.fn().mockReturnValue([ignoringTool]),
+    };
+
+    const mockGateway = {
+      checkPermission: vi.fn().mockReturnValue({ allowed: true }),
+    };
+
+    const execRecord = {
+      id: 'exec-no-overlap',
+      taskId: 'task-no-overlap',
+      agentId: 'developer',
+      status: 'running',
+      turnCount: 0,
+      toolCallCount: 0,
+      tokensUsed: 0,
+    };
+    const updateToolCall = vi.fn().mockResolvedValue(undefined);
+    const mockToolRepo = {
+      createExecution: vi.fn().mockResolvedValue(execRecord),
+      getExecution: vi.fn().mockResolvedValue(execRecord),
+      updateExecution: vi.fn().mockResolvedValue({ ...execRecord, status: 'completed' }),
+      recordToolCall: vi.fn().mockResolvedValue({ id: 'tc-no-overlap' }),
+      updateToolCall,
+      getToolCallByIdempotency: vi.fn().mockResolvedValue(null),
+      listToolCalls: vi.fn().mockResolvedValue([]),
+    };
+
+    const mockTaskRepo = {
+      updateStatus: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const engine = new ReactToolEngine(
+      mockAi as never,
+      mockRegistry as never,
+      mockGateway as never,
+      mockToolRepo as never,
+      mockTaskRepo as never,
+    );
+
+    await engine.execute({
+      taskId: 'task-no-overlap',
+      agentId: 'developer',
+      objective: 'Run ignoring timeout tool',
+      memoryEnabled: false,
+      maxTurns: 2,
+    });
+
+    expect(executeCount).toBe(1);
+    expect(updateToolCall).toHaveBeenCalledWith(
+      'tc-no-overlap',
+      expect.objectContaining({ status: 'outcome_unknown' }),
+    );
+  });
+
+  it('records failed (not outcome_unknown) when aborted before tool.execute() starts', async () => {
+    const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+    const ac = new AbortController();
+    let executed = false;
+
+    const tool = {
+      id: 'prestart_abort_tool',
+      name: 'prestart_abort_tool',
+      description: 'Should not start if already aborted',
+      idempotent: false,
+      allowedRoles: ['developer'],
+      requiredPermission: 'read_only' as const,
+      timeoutMs: 5000,
+      inputSchema: { type: 'object' as const, properties: {}, required: [] },
+      execute: async () => {
+        executed = true;
+        return { ok: true, output: {} };
+      },
+    };
+
+    const mockAi = {
+      generate: vi.fn().mockImplementation(async () => {
+        ac.abort();
+        return {
+          provider: 'mock',
+          content: '',
+          tokensUsed: 5,
+          functionCalls: [{ name: 'prestart_abort_tool', args: {} }],
+        };
+      }),
+    };
+
+    const mockRegistry = {
+      get: vi.fn().mockReturnValue(tool),
+      getTool: vi.fn().mockReturnValue(tool),
+      listForAgent: vi.fn().mockReturnValue([tool]),
+    };
+
+    const mockGateway = {
+      checkPermission: vi.fn().mockReturnValue({ allowed: true }),
+    };
+
+    const execRecord = {
+      id: 'exec-prestart',
+      taskId: 'task-prestart',
+      agentId: 'developer',
+      status: 'running',
+      turnCount: 0,
+      toolCallCount: 0,
+      tokensUsed: 0,
+    };
+    const mockToolRepo = {
+      createExecution: vi.fn().mockResolvedValue(execRecord),
+      getExecution: vi.fn().mockResolvedValue(execRecord),
+      updateExecution: vi.fn().mockResolvedValue({ ...execRecord, status: 'cancelled' }),
+      recordToolCall: vi.fn().mockResolvedValue({ id: 'tc-prestart' }),
+      updateToolCall: vi.fn().mockResolvedValue(undefined),
+      getToolCallByIdempotency: vi.fn().mockResolvedValue(null),
+      listToolCalls: vi.fn().mockResolvedValue([]),
+    };
+
+    const mockTaskRepo = {
+      updateStatus: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const engine = new ReactToolEngine(
+      mockAi as never,
+      mockRegistry as never,
+      mockGateway as never,
+      mockToolRepo as never,
+      mockTaskRepo as never,
+    );
+
+    const res = await engine.execute({
+      taskId: 'task-prestart',
+      agentId: 'developer',
+      objective: 'Run prestart abort tool',
+      memoryEnabled: false,
+      signal: ac.signal,
+    });
+
+    expect(executed).toBe(false);
+    expect(res.execution.status).toBe('cancelled');
+  });
 });
