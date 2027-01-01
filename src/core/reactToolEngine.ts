@@ -511,21 +511,32 @@ export class ReactToolEngine {
       }
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       let onAbort: (() => void) | undefined;
+      const attemptController = new AbortController();
       try {
-        const racers: Array<Promise<ToolExecutionOutput>> = [
-          tool.execute(args, ctx),
-          new Promise<ToolExecutionOutput>((_, reject) => {
-            timeoutId = setTimeout(() => reject(new Error('TOOL_TIMEOUT')), tool.timeoutMs);
-          }),
-        ];
+        const racers: Array<Promise<ToolExecutionOutput>> = [];
         if (signal) {
           racers.push(
             new Promise<ToolExecutionOutput>((_, reject) => {
-              onAbort = () => reject(new Error('TOOL_ABORTED: Execution lease lost or caller aborted.'));
+              onAbort = () => {
+                attemptController.abort(signal.reason);
+                reject(new Error('TOOL_ABORTED: Execution lease lost or caller aborted.'));
+              };
               signal.addEventListener('abort', onAbort, { once: true });
             }),
           );
+          if (signal.aborted) {
+            throw new Error('TOOL_ABORTED: Execution lease lost or caller aborted.');
+          }
         }
+        racers.push(
+          new Promise<ToolExecutionOutput>((_, reject) => {
+            timeoutId = setTimeout(() => {
+              attemptController.abort(new Error('TOOL_TIMEOUT'));
+              reject(new Error('TOOL_TIMEOUT'));
+            }, tool.timeoutMs);
+          }),
+        );
+        racers.unshift(tool.execute(args, { ...ctx, signal: attemptController.signal }));
         out = await Promise.race(racers);
         if (out.ok || !out.retryable || !tool.idempotent || retries === 1) break;
         retries += 1;

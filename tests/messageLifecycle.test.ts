@@ -905,4 +905,178 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
     expect(res.execution.status).toBe('completed');
     expect(removeSpy).toHaveBeenCalledWith('abort', expect.any(Function));
   });
+
+  it('catches sync abort triggered inside tool.execute() before returning promise', async () => {
+    const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+    const ac = new AbortController();
+    let seenAbortedInTool = false;
+
+    const syncAbortTool = {
+      id: 'sync_abort_tool',
+      name: 'sync_abort_tool',
+      description: 'Aborts caller signal synchronously inside execute',
+      idempotent: true,
+      allowedRoles: ['developer'],
+      requiredPermission: 'read_only' as const,
+      inputSchema: { type: 'object' as const, properties: {}, required: [] },
+      execute: (_args: Record<string, unknown>, ctx: { signal?: AbortSignal }) => {
+        ac.abort();
+        seenAbortedInTool = ctx.signal?.aborted === true;
+        return new Promise<string>(() => {
+          // Never resolves
+        });
+      },
+    };
+
+    const mockAi = {
+      generate: vi.fn().mockResolvedValue({
+        provider: 'mock',
+        content: '',
+        tokensUsed: 5,
+        functionCalls: [{ name: 'sync_abort_tool', args: {} }],
+      }),
+    };
+
+    const mockRegistry = {
+      get: vi.fn().mockReturnValue(syncAbortTool),
+      getTool: vi.fn().mockReturnValue(syncAbortTool),
+      listForAgent: vi.fn().mockReturnValue([syncAbortTool]),
+    };
+
+    const mockGateway = {
+      checkPermission: vi.fn().mockReturnValue({ allowed: true }),
+    };
+
+    const execRecord = {
+      id: 'exec-sync-abort',
+      taskId: 'task-sync-abort',
+      agentId: 'developer',
+      status: 'running',
+      turnCount: 0,
+      toolCallCount: 0,
+      tokensUsed: 0,
+    };
+    const mockToolRepo = {
+      createExecution: vi.fn().mockResolvedValue(execRecord),
+      getExecution: vi.fn().mockResolvedValue(execRecord),
+      updateExecution: vi.fn().mockResolvedValue({ ...execRecord, status: 'failed' }),
+      recordToolCall: vi.fn().mockResolvedValue({ id: 'tc-sync-abort' }),
+      updateToolCall: vi.fn().mockResolvedValue(undefined),
+      getToolCallByIdempotency: vi.fn().mockResolvedValue(null),
+      listToolCalls: vi.fn().mockResolvedValue([]),
+    };
+
+    const mockTaskRepo = {
+      updateStatus: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const engine = new ReactToolEngine(
+      mockAi as never,
+      mockRegistry as never,
+      mockGateway as never,
+      mockToolRepo as never,
+      mockTaskRepo as never,
+    );
+
+    await expect(
+      engine.execute({
+        taskId: 'task-sync-abort',
+        agentId: 'developer',
+        objective: 'Run sync abort tool',
+        memoryEnabled: false,
+        signal: ac.signal,
+      }),
+    ).rejects.toThrow('TOOL_ABORTED');
+
+    expect(seenAbortedInTool).toBe(true);
+  });
+
+  it('aborts ctx.signal when tool execution hits TOOL_TIMEOUT', async () => {
+    const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+    let ctxSignalAborted = false;
+
+    const slowTool = {
+      id: 'slow_timeout_tool',
+      name: 'slow_timeout_tool',
+      description: 'Hangs until aborted by timeout',
+      idempotent: true,
+      allowedRoles: ['developer'],
+      requiredPermission: 'read_only' as const,
+      timeoutMs: 25,
+      inputSchema: { type: 'object' as const, properties: {}, required: [] },
+      execute: (_args: Record<string, unknown>, ctx: { signal?: AbortSignal }) => {
+        return new Promise<string>((_resolve, reject) => {
+          ctx.signal?.addEventListener(
+            'abort',
+            () => {
+              ctxSignalAborted = true;
+              reject(new Error('TOOL_TIMEOUT'));
+            },
+            { once: true },
+          );
+        });
+      },
+    };
+
+    const mockAi = {
+      generate: vi.fn().mockResolvedValue({
+        provider: 'mock',
+        content: '',
+        tokensUsed: 5,
+        functionCalls: [{ name: 'slow_timeout_tool', args: {} }],
+      }),
+    };
+
+    const mockRegistry = {
+      get: vi.fn().mockReturnValue(slowTool),
+      getTool: vi.fn().mockReturnValue(slowTool),
+      listForAgent: vi.fn().mockReturnValue([slowTool]),
+    };
+
+    const mockGateway = {
+      checkPermission: vi.fn().mockReturnValue({ allowed: true }),
+    };
+
+    const execRecord = {
+      id: 'exec-timeout',
+      taskId: 'task-timeout',
+      agentId: 'developer',
+      status: 'running',
+      turnCount: 0,
+      toolCallCount: 0,
+      tokensUsed: 0,
+    };
+    const mockToolRepo = {
+      createExecution: vi.fn().mockResolvedValue(execRecord),
+      getExecution: vi.fn().mockResolvedValue(execRecord),
+      updateExecution: vi.fn().mockResolvedValue({ ...execRecord, status: 'failed' }),
+      recordToolCall: vi.fn().mockResolvedValue({ id: 'tc-timeout' }),
+      updateToolCall: vi.fn().mockResolvedValue(undefined),
+      getToolCallByIdempotency: vi.fn().mockResolvedValue(null),
+      listToolCalls: vi.fn().mockResolvedValue([]),
+    };
+
+    const mockTaskRepo = {
+      updateStatus: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const engine = new ReactToolEngine(
+      mockAi as never,
+      mockRegistry as never,
+      mockGateway as never,
+      mockToolRepo as never,
+      mockTaskRepo as never,
+    );
+
+    const res = await engine.execute({
+      taskId: 'task-timeout',
+      agentId: 'developer',
+      objective: 'Run slow timeout tool',
+      memoryEnabled: false,
+      maxTurns: 1,
+    });
+
+    expect(ctxSignalAborted).toBe(true);
+    expect(res.execution.status).toBe('failed');
+  });
 });

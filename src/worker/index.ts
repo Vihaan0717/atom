@@ -1912,6 +1912,9 @@ export async function runScheduledLifecycleRecovery(
             inputSummary: prompt,
             startedAt: new Date().toISOString(),
           });
+          const taskPermissions = Array.isArray(originalMsg.payload.taskPermissions)
+            ? originalMsg.payload.taskPermissions.filter((p): p is string => typeof p === 'string')
+            : undefined;
           try {
             const execRes = await recoveryEngine.execute({
               taskId: originalMsg.taskId,
@@ -1920,6 +1923,7 @@ export async function runScheduledLifecycleRecovery(
               memoryEnabled: true,
               memoryScope: `agent:${rec.receiverAgent}`,
               signal,
+              taskPermissions,
             });
             await repos.runs.complete(run.id, execRes.finalOutput ?? 'Recovered execution completed.');
           } catch (err) {
