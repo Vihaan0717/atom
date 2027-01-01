@@ -108,17 +108,6 @@ export class ReactToolEngine {
     const existingCalls = await this.repo.listToolCalls(exec.id);
     const approvedCall = existingCalls.find((c) => c.id === existingApproval.toolCallId);
 
-    if (existingApproval.status === 'approved' && approvedCall?.status === 'pending') {
-      await this.repo.updateToolCall(existingApproval.toolCallId, {
-        status: 'outcome_unknown',
-        observationSummary: 'Worker crashed while approved tool call was executing; marked outcome_unknown.',
-        completedAt: new Date().toISOString(),
-      });
-      throw new Error(
-        `OUTCOME_UNKNOWN_LOCKED: Approved tool call '${existingApproval.toolCallId}' was already executing and may have produced side effects.`,
-      );
-    }
-
     const isCrashRecovery =
       decision === 'approved' &&
       existingApproval.status === 'approved' &&
