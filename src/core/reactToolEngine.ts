@@ -99,6 +99,7 @@ export class ReactToolEngine {
     decidedBy: string,
     reason?: string,
     workspaceFiles?: Record<string, string>,
+    operationId?: string,
   ): Promise<ReactExecutionResult> {
     const existingApproval = await this.repo.getApproval(approvalId);
     if (!existingApproval) throw new Error('Approval record not found.');
@@ -158,12 +159,19 @@ export class ReactToolEngine {
       4096,
     );
 
+    const existingCalls = await this.repo.listToolCalls(exec.id);
+    const approvedCall = existingCalls.find((c) => c.id === existingApproval.toolCallId);
+    const keyParts = approvedCall?.idempotencyKey.split(':') ?? [];
+    const inferredOpId = keyParts.length === 4 ? keyParts[1] : undefined;
+    const effectiveOperationId = operationId ?? inferredOpId;
+
     const resumedExec = (await this.repo.updateExecution(exec.id, { status: 'running' }))!;
     return this.runLoop(resumedExec, [obsText], {
       taskId: exec.taskId,
       agentId: exec.agentId,
       objective: exec.objective,
       workspaceFiles,
+      operationId: effectiveOperationId,
     });
   }
 

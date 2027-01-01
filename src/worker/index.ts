@@ -1120,6 +1120,12 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
       objective: body.objective,
       workspaceFiles: body.workspaceFiles,
       maxTurns: body.maxTurns,
+      operationId:
+        (typeof (body as { operationId?: unknown }).operationId === 'string'
+          ? (body as { operationId: string }).operationId
+          : undefined) ??
+        request.headers.get('x-idempotency-key') ??
+        undefined,
     });
     return json(result, 201);
   }

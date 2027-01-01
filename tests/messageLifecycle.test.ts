@@ -1623,4 +1623,97 @@ describe('Milestone 02.1 — Inter-Agent Message Lifecycle & Delivery Reliabilit
 
     expect(executeCount).toBe(2);
   });
+
+  it('preserves operationId across resumeAfterApproval() and rejects duplicate approval', async () => {
+    const { ReactToolEngine } = await import('../src/core/reactToolEngine');
+    const { InMemoryToolExecutionRepository } = await import('../src/core/cap03Repositories');
+    const repo = new InMemoryToolExecutionRepository();
+    let followUpKey = '';
+
+    const approvalTool = {
+      id: 'approval_op_tool',
+      name: 'approval_op_tool',
+      description: 'Requires owner approval',
+      idempotent: true,
+      requiresOwnerApproval: true,
+      allowedRoles: ['developer'],
+      requiredPermission: 'read_only' as const,
+      timeoutMs: 5000,
+      inputSchema: { type: 'object' as const, properties: {}, required: [] },
+      execute: async () => ({ ok: true, output: { approved: true } }),
+    };
+
+    const followUpTool = {
+      id: 'followup_op_tool',
+      name: 'followup_op_tool',
+      description: 'Runs after approval',
+      idempotent: true,
+      allowedRoles: ['developer'],
+      requiredPermission: 'read_only' as const,
+      timeoutMs: 5000,
+      inputSchema: { type: 'object' as const, properties: {}, required: [] },
+      execute: async () => ({ ok: true, output: { done: true } }),
+    };
+
+    const mockAi = {
+      generate: vi
+        .fn()
+        .mockResolvedValueOnce({
+          provider: 'mock',
+          content: '',
+          tokensUsed: 5,
+          functionCalls: [{ name: 'approval_op_tool', args: {} }],
+        })
+        .mockResolvedValueOnce({
+          provider: 'mock',
+          content: '',
+          tokensUsed: 5,
+          functionCalls: [{ name: 'followup_op_tool', args: {} }],
+        })
+        .mockResolvedValueOnce({
+          provider: 'mock',
+          content: 'All done.',
+          tokensUsed: 5,
+        }),
+    };
+
+    const engine = new ReactToolEngine(
+      mockAi as never,
+      {
+        get: (name: string) => (name === 'approval_op_tool' ? approvalTool : followUpTool),
+        getTool: (name: string) => (name === 'approval_op_tool' ? approvalTool : followUpTool),
+        listForAgent: () => [approvalTool, followUpTool],
+      } as never,
+      { checkPermission: vi.fn().mockReturnValue({ allowed: true }) } as never,
+      repo,
+      { updateStatus: vi.fn().mockResolvedValue(undefined) } as never,
+    );
+
+    const first = await engine.execute({
+      taskId: 'task-approval-op',
+      operationId: 'op-approval-1',
+      agentId: 'developer',
+      objective: 'Run approval then followup',
+      memoryEnabled: false,
+      maxTurns: 3,
+    });
+
+    expect(first.execution.status).toBe('awaiting_approval');
+    expect(first.pendingApproval).toBeDefined();
+
+    const resumed = await engine.resumeAfterApproval(
+      first.pendingApproval!.id,
+      'approved',
+      'owner@example.com',
+    );
+
+    expect(resumed.execution.status).toBe('completed');
+    const followUpCall = resumed.toolCalls.find((c) => c.toolId === 'followup_op_tool');
+    followUpKey = followUpCall?.idempotencyKey ?? '';
+    expect(followUpKey).toContain('task-approval-op:op-approval-1:followup_op_tool:');
+
+    await expect(
+      engine.resumeAfterApproval(first.pendingApproval!.id, 'approved', 'owner@example.com'),
+    ).rejects.toThrow('already decided');
+  });
 });
