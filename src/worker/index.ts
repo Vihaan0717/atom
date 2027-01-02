@@ -90,6 +90,7 @@ import {
 } from '../core/evaluationEngine';
 import { ReactToolEngine } from '../core/reactToolEngine';
 import { routeIntent } from '../core/intentRouter';
+import { dispatchJarvisRequest } from '../core/jarvisDispatcher';
 import { Cap03ToolRegistry } from '../core/toolRegistry';
 import {
   JarvisSkillRouter,
@@ -1063,6 +1064,69 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
     }
     const route = routeIntent(body.input, body.context as never);
     return json({ route }, 200);
+  }
+
+  if (path === '/api/jarvis/dispatch' && request.method === 'POST') {
+    const body = (await request.json().catch(() => null)) as {
+      message?: unknown;
+      taskId?: unknown;
+      operationId?: unknown;
+      context?: { previousAgent?: unknown; previousObjective?: unknown };
+    } | null;
+    if (!body || typeof body.message !== 'string') {
+      return json({ error: 'message string is required' }, 400);
+    }
+    const VALID_INTENT_AGENTS = new Set([
+      'jarvis',
+      'commander',
+      'research',
+      'developer',
+      'analyst',
+      'auditor',
+      'automation',
+      'memory',
+      'document',
+    ]);
+    if (body.context?.previousAgent !== undefined) {
+      if (typeof body.context.previousAgent !== 'string' || !VALID_INTENT_AGENTS.has(body.context.previousAgent)) {
+        return json({ error: 'Invalid context.previousAgent' }, 400);
+      }
+    }
+    const rawOpId =
+      (typeof body.operationId === 'string' ? body.operationId : undefined) ??
+      request.headers.get('x-idempotency-key') ??
+      undefined;
+    const operationId = rawOpId !== undefined ? rawOpId.trim() : undefined;
+    if (operationId !== undefined && (operationId.length === 0 || !/^[a-zA-Z0-9._-]+$/.test(operationId))) {
+      return json({ error: 'Invalid operationId: must be non-empty and contain only [a-zA-Z0-9._-].' }, 400);
+    }
+    const dispatchOrchestrator = new SwarmOrchestrator(
+      aiAdapter,
+      securityGateway,
+      commanderService,
+      bus,
+      repos.tasks,
+      repos.workflows,
+      repos.runs,
+      repos.decisions,
+      reqSkillRouter,
+      protocolRouter,
+      protocolContextAuthority,
+      lifecycleManager,
+    );
+    const result = await dispatchJarvisRequest(
+      {
+        message: body.message,
+        taskId: typeof body.taskId === 'string' ? body.taskId : undefined,
+        operationId,
+        context: body.context as never,
+      },
+      {
+        reactEngine,
+        orchestrator: dispatchOrchestrator,
+      },
+    );
+    return json(result, 200);
   }
 
   if (path === '/api/executions/react' && request.method === 'POST') {
